@@ -51,6 +51,11 @@ Options for the M step:
   all blocks (Fritz, Garcia-Escudero & Mayo-Iscar, 2012), which keeps the
   likelihood bounded and avoids spurious solutions.
 
+The posteriors and the M step are computed from sufficient statistics
+(counts, sums and sums of outer products of the used cells per row/column
+and cluster), and the log-likelihood and the trimming only use each cell's
+distance to its own block, so no (n, p, g, m) array is ever built.
+
 Initial block parameters come from robust estimators applied to random
 partitions: the Minimum Covariance Determinant (MCD) for d > 1, the median
 and the Qn scale for d = 1, each computed on at most ``init_max_cells``
@@ -449,7 +454,9 @@ def _log_likelihood(x, z, w, pi, rho, mu, sigma, mask = None) -> float:
     ----------
     x : ndarray, shape (n, p, d)
     z : ndarray, shape (n, g)
+        Hard row partition.
     w : ndarray, shape (p, m)
+        Hard column partition.
     pi : ndarray, shape (g,)
     rho : ndarray, shape (m,)
     mu : ndarray, shape (g, m, d)
@@ -461,19 +468,24 @@ def _log_likelihood(x, z, w, pi, rho, mu, sigma, mask = None) -> float:
     -------
     float
         Value of the criterion.
+
+    Notes
+    -----
+    Only each cell's distance to its own block is computed
+    (``_own_block_mahalanobis``), which requires hard partitions.
     """
 
     if mask is None:
         mask = np.ones(x.shape[:2])
 
-    # (n, p, g, m): distance of every cell to every block
-    mahalanobis2_all = _mahalanobis_distance_squared(x, mu, sigma)
+    own_dist = _own_block_mahalanobis(x, z, w, mu, sigma)               # (n, p)
+    n_used = z.T @ mask @ w                                             # (g, m)
 
     log_l = np.dot(np.sum(z, axis=0), np.log(pi)) + \
             np.dot(np.sum(w, axis=0), np.log(rho)) - \
-            0.5 * np.size(x, 2) * np.einsum("ik,ij,jl->", z, mask, w) * np.log(2 * np.pi) - \
-            0.5 * np.einsum("ik,ij,kl,jl->", z, mask, np.log(np.linalg.det(sigma)), w) - \
-            0.5 * np.einsum("ik,ij,ijkl,jl->", z, mask, mahalanobis2_all, w)
+            0.5 * np.size(x, 2) * n_used.sum() * np.log(2 * np.pi) - \
+            0.5 * np.sum(n_used * np.log(np.linalg.det(sigma))) - \
+            0.5 * np.sum(mask * own_dist)
 
     return float(log_l)
 
@@ -852,6 +864,12 @@ def _row_posterior_mn(
 
     Notes
     -----
+    The sum of squared Mahalanobis distances over the cells of row ``i`` in
+    column cluster ``l`` only depends on the count, sum and sum of outer
+    products of those cells (see ``_row_suff_stats``), so the
+    ``(n, p, g, m)`` array of all cell-to-block distances is never built.
+    Cost ``O(n p m d^2 + n m g d^2)`` instead of ``O(n p g m d^2)``.
+
     A small ridge ``1e-12 * I`` is added to every covariance for numerical
     safety; ``1e-12`` is also added inside the logs to avoid log(0).
     """
@@ -859,19 +877,27 @@ def _row_posterior_mn(
     const = 1.e-12
     n, p, d = x.shape
 
-    sigma_reg = gamma[1] + const * np.eye(d)
-    dist_m = _mahalanobis_distance_squared(x, gamma[0], sigma_reg)  # (n, p, g, m)
-
     if mask is None:
         mask = np.ones((n, p))
+
+    mu, sigma = gamma
+    sigma_reg = sigma + const * np.eye(d)
+    prec = np.linalg.inv(sigma_reg)                                     # (g, m, d, d)
+    log_det = np.log(np.linalg.det(sigma_reg) + const)                  # (g, m)
+
+    # Centre the data (and the means) to limit cancellation in the expanded
+    # quadratic form; Mahalanobis distances are shift invariant.
+    x_bar = _used_mean(x, mask)
+    s0, s1, s2 = _row_suff_stats(x - x_bar, w, mask)                    # (n, m), (n, m, d), (n, m, d, d)
+    maha = _summed_mahalanobis(s0, s1, s2, mu - x_bar, prec)            # (n, g)
 
     # Unnormalised log-posterior, shape (n, g):
     #   log prior - 0.5 * sum log det - 0.5 * sum Mahalanobis^2 - 0.5 * d * N_i * log(2 pi)
     # where N_i = number of used cells in row i.
-    s = np.repeat(np.log(pi + const)[np.newaxis, :], n, axis=0) - \
-        0.5 * np.einsum("jl,ij,kl->ik", w, mask, np.log(np.linalg.det(sigma_reg) + const)) - \
-        0.5 * np.einsum("jl,ij,ijkl->ik", w, mask, dist_m) - \
-        0.5 * d * np.log(2 * np.pi) * np.expand_dims(np.einsum("jl,ij->i", w, mask), axis=1)
+    s = np.log(pi + const)[np.newaxis, :] - \
+        0.5 * s0 @ log_det.T - \
+        0.5 * maha - \
+        0.5 * d * np.log(2 * np.pi) * s0.sum(axis=1, keepdims=True)
 
     # Normalise in log space
     log_den = np.expand_dims(logsumexp(s, axis=1), 1)
@@ -913,23 +939,33 @@ def _col_posterior_mn(
 
     Notes
     -----
-    Same regularisation as in ``row_posterior_mn``.
+    Same sufficient-statistics computation and regularisation as in
+    ``row_posterior_mn``, with the roles of rows and columns swapped.
     """
 
     const = 1.e-12
     n, p, d = x.shape
 
-    sigma_reg = gamma[1] + const * np.eye(d)
-    mal_dist = _mahalanobis_distance_squared(x, gamma[0], sigma_reg)  # (n, p, g, m)
-
     if mask is None:
         mask = np.ones((n, p))
 
+    mu, sigma = gamma
+    sigma_reg = sigma + const * np.eye(d)
+    prec = np.linalg.inv(sigma_reg)
+    log_det = np.log(np.linalg.det(sigma_reg) + const)                  # (g, m)
+
+    x_bar = _used_mean(x, mask)
+    # Statistics per (column j, row cluster k): transpose so columns lead
+    s0, s1, s2 = _row_suff_stats((x - x_bar).transpose(1, 0, 2), z, mask.T)   # (p, g), ...
+    maha = _summed_mahalanobis(s0, s1, s2,
+                               (mu - x_bar).transpose(1, 0, 2),
+                               prec.transpose(1, 0, 2, 3))              # (p, m)
+
     # Unnormalised log-posterior, shape (p, m)
-    t = np.repeat(np.log(rho + const)[:, np.newaxis], p, axis=1).T - \
-        0.5 * np.einsum("ik,ij,kl->jl", z, mask, np.log(np.linalg.det(sigma_reg) + const)) - \
-        0.5 * np.einsum("ik,ij,ijkl->jl", z, mask, mal_dist) - \
-        0.5 * d * np.log(2 * np.pi) * np.expand_dims(np.einsum("ik,ij->j", z, mask), axis=1)
+    t = np.log(rho + const)[np.newaxis, :] - \
+        0.5 * s0 @ log_det - \
+        0.5 * maha - \
+        0.5 * d * np.log(2 * np.pi) * s0.sum(axis=1, keepdims=True)
 
     log_den = np.expand_dims(logsumexp(t, axis=1), 1)
     t = np.exp(t - log_den)
@@ -982,8 +1018,11 @@ def _block_estimates_mn(
 
     Notes
     -----
-    Computed block by block, so memory is ``O(n * p * d)`` rather than
-    ``O(g * m * n * p * d)``.
+    All blocks are computed at once from the block counts, sums and sums of
+    outer products (``z^T S w``-type products), i.e. one pass over the data:
+    ``O(n p m d^2)`` instead of ``O(g m n p d^2)``. The data are centred on
+    the overall mean of the used cells first, to limit cancellation in
+    ``S2 - N mu mu^T``.
     """
 
     n, p, d = x.shape
@@ -994,17 +1033,18 @@ def _block_estimates_mn(
     if mask0 is None:
         mask0 = np.ones((n, p))
 
-    # Number of used cells per block, shape (g, m)
-    den = np.einsum("ik,ij,jl->kl", z, mask, w)
+    x_bar = _used_mean(x, mask)
+    s0, s1, s2 = _row_suff_stats(x - x_bar, w, mask)
 
-    mu = np.zeros((g, m, d))
-    sigma = np.zeros((g, m, d, d))
-    for k, l in product(range(g), range(m)):
-        # (n, p) weights: 1 for used cells of block (k, l), 0 elsewhere
-        wt = np.outer(z[:, k], w[:, l]) * mask
-        mu[k, l] = np.einsum("ij,ijd->d", wt, x) / den[k, l]
-        x_c = x - mu[k, l]
-        sigma[k, l] = np.einsum("ij,ijd,ijt->dt", wt, x_c, x_c) / (den[k, l] - 1)
+    # Block statistics: number of used cells, sums, sums of outer products
+    den = z.T @ s0                                                      # (g, m)
+    sum1 = (z.T @ s1.reshape(n, -1)).reshape(g, m, d)
+    sum2 = (z.T @ s2.reshape(n, -1)).reshape(g, m, d, d)
+
+    mu_c = sum1 / den[..., None]
+    sigma = (sum2 - den[..., None, None] * mu_c[..., :, None] * mu_c[..., None, :]) \
+        / (den - 1)[..., None, None]
+    mu = mu_c + x_bar
 
     if consistency:
         # Observed cells per block (used + trimmed, excluding missing)
@@ -1022,8 +1062,7 @@ def _block_estimates_mn(
         eigenvalues_list = _eigen_restriction(eigenvalues_list, den.ravel(), c=c)
 
         # Reconstruct sigma = V diag(lambda) V^T for each block
-        pre_sigma_new = np.array([np.diag(eigenvalues_list[:, i]) for i in range(g * m)])
-        sigma_new = eig_vects @ pre_sigma_new @ eig_vects.transpose(0, 2, 1)
+        sigma_new = (eig_vects * eigenvalues_list.T[:, None, :]) @ eig_vects.transpose(0, 2, 1)
 
         sigma[:] = sigma_new.reshape(g, m, d, d)
 
@@ -1031,6 +1070,119 @@ def _block_estimates_mn(
     sigma = 0.5 * (sigma + sigma.swapaxes(-1, -2))
 
     return mu, sigma
+
+
+def _used_mean(x, mask):
+    """Mean of the used cells (mask = 1), shape (d,); 0 if there are none."""
+    n_used = mask.sum()
+    if n_used == 0:
+        return np.zeros(x.shape[2])
+    return np.einsum("ij,ijd->d", mask, x) / n_used
+
+
+def _row_suff_stats(x, w, mask):
+    """
+    Sufficient statistics of the used cells per (row, column cluster).
+
+    Parameters
+    ----------
+    x : ndarray, shape (n, p, d)
+    w : ndarray, shape (p, m)
+        Column partition (one-hot).
+    mask : ndarray, shape (n, p)
+
+    Returns
+    -------
+    s0 : ndarray, shape (n, m)        number of used cells
+    s1 : ndarray, shape (n, m, d)     sum of x_ij
+    s2 : ndarray, shape (n, m, d, d)  sum of x_ij x_ij^T
+
+    Notes
+    -----
+    Called with ``x.transpose(1, 0, 2)``, ``z`` and ``mask.T`` it gives the
+    statistics per (column, row cluster).
+    """
+    n, p, d = x.shape
+    m = w.shape[1]
+    w = w.astype(float, copy=False)
+    xm = x * mask[..., None]                                            # zero out unused cells
+    s0 = mask @ w
+    s1 = np.matmul(xm.transpose(0, 2, 1), w).transpose(0, 2, 1)         # (n, m, d)
+    xx = (xm[..., :, None] * x[..., None, :]).reshape(n, p, d * d)
+    s2 = np.matmul(xx.transpose(0, 2, 1), w).transpose(0, 2, 1).reshape(n, m, d, d)
+    return s0, s1, s2
+
+
+def _summed_mahalanobis(s0, s1, s2, mu, prec):
+    """
+    Sums of squared Mahalanobis distances from sufficient statistics.
+
+    For each unit ``a`` (row or column) and cluster ``c`` on the same side::
+
+        out[a, c] = sum_b sum_{cells of a in cluster b} (x - mu_cb)^T P_cb (x - mu_cb)
+                  = sum_b [ tr(P_cb s2_ab) - 2 mu_cb^T P_cb s1_ab + s0_ab mu_cb^T P_cb mu_cb ]
+
+    where ``b`` runs over the clusters of the other side.
+
+    Parameters
+    ----------
+    s0, s1, s2 : ndarrays, shapes (A, B), (A, B, d), (A, B, d, d)
+        Output of ``_row_suff_stats``.
+    mu : ndarray, shape (C, B, d)
+    prec : ndarray, shape (C, B, d, d)
+        Precision matrices (inverse covariances).
+
+    Returns
+    -------
+    ndarray, shape (A, C)
+    """
+    a = s0.shape[0]
+    c_ = mu.shape[0]
+    prec_mu = np.einsum("cbde,cbe->cbd", prec, mu)                      # (C, B, d)
+    quad = np.einsum("cbd,cbd->cb", mu, prec_mu)                        # (C, B)
+    return (s2.reshape(a, -1) @ prec.reshape(c_, -1).T
+            - 2.0 * s1.reshape(a, -1) @ prec_mu.reshape(c_, -1).T
+            + s0 @ quad.T)
+
+
+def _own_block_mahalanobis(x, z, w, mu, sigma):
+    """
+    Squared Mahalanobis distance of every cell to its own block.
+
+    Parameters
+    ----------
+    x : ndarray, shape (n, p, d)
+    z : ndarray, shape (n, g)   hard row partition
+    w : ndarray, shape (p, m)   hard column partition
+    mu : ndarray, shape (g, m, d)
+    sigma : ndarray, shape (g, m, d, d)
+
+    Returns
+    -------
+    ndarray, shape (n, p)
+        ``out[i, j]`` = distance of ``x_ij`` to block ``(k(i), l(j))``; 0 for
+        cells whose row or column is unassigned (all-zero row of ``z`` /
+        ``w``), as with ``einsum("ik,ijkl,jl->ij", z, all_distances, w)``.
+
+    Notes
+    -----
+    Every cell is visited once: ``O(n p d^2)``, versus ``O(n p g m d^2)``
+    for all cell-to-block distances.
+    """
+    n, p, d = x.shape
+    g, m = mu.shape[:2]
+    prec = np.linalg.inv(sigma)
+    rows = [np.flatnonzero(z[:, k]) for k in range(g)]
+    cols = [np.flatnonzero(w[:, l]) for l in range(m)]
+
+    out = np.zeros((n, p))
+    for k, l in product(range(g), range(m)):
+        r, c = rows[k], cols[l]
+        if r.size == 0 or c.size == 0:
+            continue
+        x_c = x[np.ix_(r, c)] - mu[k, l]
+        out[np.ix_(r, c)] = np.einsum("ijd,de,ije->ij", x_c, prec[k, l], x_c)
+    return out
 
 
 def _mahalanobis_distance_squared(x, mu, sigma):
@@ -1109,10 +1261,8 @@ def _impartial_trimming(
     if k == 0:
         return mask
 
-    # Distance to own block only: z and w are one-hot, so the sum over (k, l)
-    # selects the cell's own block. Shape (n, p).
-    dist_all = _mahalanobis_distance_squared(x, mu, sigma)
-    dist_m_squared = np.einsum("ik,ijkl,jl->ij", z, dist_all, w)
+    # Distance of every cell to its own block, shape (n, p)
+    dist_m_squared = _own_block_mahalanobis(x, z, w, mu, sigma)
 
     # Missing cells can never be selected
     flat_dist = dist_m_squared.ravel().astype(float)
@@ -1455,9 +1605,9 @@ def _solve_min_cost_flow_graph(edges, costs, capacities, supplies, n_C, n_X):
         raise RuntimeError(f"Min-cost-flow did not find an optimal solution (status={status})")
 
     # Flows on the first n_X * n_C arcs (X -> C', row-major) form the
-    # (n_X, n_C) 0/1 assignment matrix
-    labels_M = np.array(
-        [min_cost_flow.flow(i) for i in range(n_X * n_C)]
+    # (n_X, n_C) 0/1 assignment matrix (vectorised read-out)
+    labels_M = np.asarray(
+        min_cost_flow.flows(np.arange(n_X * n_C))
     ).reshape(n_X, n_C).astype('int32')
 
     return labels_M.argmax(axis=1)
