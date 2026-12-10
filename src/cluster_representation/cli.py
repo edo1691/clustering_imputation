@@ -19,6 +19,7 @@ _STAGE_FUNCTIONS = {
     "transform_test": stages.transform_test,
     "evaluate": stages.evaluate,
     "classification_benchmark": stages.classification_benchmark,
+    "refresh_classification_results": stages.refresh_classification_results,
     "migrate_results": stages.migrate_results,
 }
 

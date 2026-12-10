@@ -1,3 +1,4 @@
+from cluster_representation.display_labels import display_label
 import copy
 import json
 
@@ -100,7 +101,7 @@ def test_end_to_end_pipeline_writes_reusable_artifacts(small_config):
         cells = [cell.strip() for cell in line.strip("|").split("|")]
         scenario = metrics["scenarios"]["gdpr_{}".format(percent)]
         assert cells[:4] == [
-            "constrained_kmeans (k=3)",
+            "CC (k=3)",
             str(percent),
             "—",
             "—",
@@ -229,7 +230,7 @@ def test_overall_comparison_uses_configured_range(small_config_path):
     assert [int(row[1]) for row in rows] == [10, 20, 30]
     for row in rows:
         scenario = metrics["scenarios"]["gdpr_{}".format(row[1])]
-        assert row[0] == "constrained_kmeans (k=3)"
+        assert row[0] == "CC (k=3)"
         if scenario["replaced_rows_nmae"] is None:
             assert row[4] == "—"
         else:
@@ -257,7 +258,7 @@ def test_combined_report_aligns_scenarios_and_reuses_fitted_candidates(
     evaluation_result = next(result for result in results if result.stage == "evaluate")
     root = small_search_config.artifact_dir
     markdown = (root / "tables/overall_comparison.md").read_text(encoding="utf-8")
-    assert "| constrained_kmeans (k=3) | 20 |" in markdown
+    assert "| CC (k=3) | 20 |" in markdown
     assert "Baseline" not in markdown
     assert "CC |" not in markdown
     assert "RCCC" not in markdown
@@ -395,7 +396,7 @@ def test_cluster_selection_report_uses_saved_candidate_metadata_and_ranks_metric
     rows = [
         [cell.strip() for cell in line.strip("|").split("|")]
         for line in markdown.splitlines()
-        if line.startswith("| constrained_kmeans")
+        if line.startswith("| CC")
     ]
     assert len(rows) == len(comparison)
     assert [int(row[1]) for row in rows] == comparison["n_clusters"].tolist()
@@ -685,7 +686,7 @@ def test_auto_selection_routes_all_downstream_artifacts_through_resolved_model(
     report_rows = [
         [cell.strip() for cell in line.strip("|").split("|")]
         for line in report.splitlines()
-        if line.startswith("| constrained_kmeans")
+        if line.startswith("| CC")
     ]
     assert len(report_rows) == 3
     assert next(row for row in report_rows if int(row[1]) == selected_k)[9] == "Yes"
@@ -808,7 +809,7 @@ def test_spectral_coclustering_runs_fixed_and_auto_pipeline_without_retraining(
     report_rows = [
         [cell.strip() for cell in line.strip("|").split("|")]
         for line in report.splitlines()
-        if line.startswith("| spectral_coclustering")
+        if line.startswith("| Spectral")
     ]
     assert len(report_rows) == 2
     assert next(row for row in report_rows if int(row[1]) == selected)[9] == "Yes"
@@ -818,7 +819,7 @@ def test_spectral_coclustering_runs_fixed_and_auto_pipeline_without_retraining(
         [
             line
             for line in overall.splitlines()
-            if line.startswith("| spectral_coclustering")
+            if line.startswith("| Spectral")
         ]
     ) == 6
     assert "Constraints: not applicable" in overall
@@ -943,15 +944,15 @@ def test_pipeline_runs_selected_models_in_order_and_combines_run_reports(
     overall_rows = [
         line
         for line in overall.splitlines()
-        if line.startswith("| constrained_kmeans")
-        or line.startswith("| spectral_coclustering")
+        if line.startswith("| CC")
+        or line.startswith("| Spectral")
     ]
     assert len(overall_rows) == 20
-    assert sum(line.startswith("| constrained_kmeans") for line in overall_rows) == 10
-    assert sum(line.startswith("| spectral_coclustering") for line in overall_rows) == 10
+    assert sum(line.startswith("| CC") for line in overall_rows) == 10
+    assert sum(line.startswith("| Spectral") for line in overall_rows) == 10
     for model_name in ("constrained_kmeans", "spectral_coclustering"):
         model_rows = [
-            line for line in overall_rows if line.startswith("| {}".format(model_name))
+            line for line in overall_rows if line.startswith("| {}".format(display_label(model_name)))
         ]
         assert [
             int(line.split("|")[2].strip()) for line in model_rows
@@ -973,11 +974,11 @@ def test_pipeline_runs_selected_models_in_order_and_combines_run_reports(
         root / "tables/cluster_selection_comparison.md"
     ).read_text(encoding="utf-8")
     assert any(
-        line.startswith("| constrained_kmeans")
+        line.startswith("| CC")
         for line in cluster_report.splitlines()
     )
     assert any(
-        line.startswith("| spectral_coclustering")
+        line.startswith("| Spectral")
         for line in cluster_report.splitlines()
     )
     assert "Selection mode: auto." in cluster_report
@@ -993,7 +994,7 @@ def test_pipeline_runs_selected_models_in_order_and_combines_run_reports(
     ]
     assert len(feature_rows) == 2 * len(scenario_names) * len(config["features"])
     expected_order = [
-        (model_name, scenario_name, feature["name"])
+        (display_label(model_name), scenario_name, feature["name"])
         for model_name in ("constrained_kmeans", "spectral_coclustering")
         for scenario_name in scenario_names
         for feature in config["features"]
@@ -1008,6 +1009,7 @@ def test_pipeline_runs_selected_models_in_order_and_combines_run_reports(
             "gdpr_{}".format(row[1]),
             row[2],
         )
+        model_name = {display_label(name): name for name in config.models_run}[model_name]
         selected_k = storage.selected_candidate(config.for_model(model_name))
         model_metrics = json.loads(
             (

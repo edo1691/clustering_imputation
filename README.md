@@ -760,17 +760,15 @@ status. Additional classifiers can be configured, including `logistic_regression
 
 The standalone exporter reads only these JSON summaries. It never opens datasets,
 predictions or models, recomputes metrics, or selects a winner. Missing summaries
-identify the producer stage to rerun. It writes seven full-precision Parquet and
-copy-ready LaTeX `.txt` tables per classifier plus `paper/export_manifest.json`.
+identify the producer stage to rerun. It writes full-precision Parquet and copy-ready LaTeX `.txt` tables per classifier plus `paper/export_manifest.json`, including one overall table per saved scenario unless explicitly filtered.
 
 ```bash
-./.venv/bin/python -m cluster_representation.paper_tables --run-dir artifacts/csv/taiwan/taiwan_csv_validation --classifier xgboost --reference-scenario gdpr_40
-./.venv/bin/python -m cluster_representation.paper_tables --run-dir artifacts/synthetic_dataset_smoke --classifier xgboost --reference-scenario gdpr_40
+./.venv/bin/python -m cluster_representation.paper_tables --run-dir artifacts/csv/taiwan/taiwan_csv_validation --classifier xgboost
+./.venv/bin/python -m cluster_representation.paper_tables --run-dir artifacts/synthetic_dataset_smoke --classifier xgboost
 ```
 
 Omit `--classifier` to export separately for every saved classifier. Change the
-sensitivity display with `--rates 10 20 40 60 80 100`. An explicit reference
-scenario is required unless saved in the run's report configuration. Output is
+sensitivity display with `--rates 10 20 40 60 80 100`. The scenario argument is optional; without it, overall tables cover each saved scenario. Output is
 `<run>/paper/<classifier>/`, overridable with `--output-dir`.
 
 Paper notation uses m for customer clusters and p for feature clusters, corresponding
@@ -820,3 +818,47 @@ Capture both progress and the existing JSON stage summaries with:
 ```
 
 Paper exports use the same live logging and continue to read only persisted JSON.
+
+
+### Refresh classification F1 and overall exports
+
+Classification evaluation records positive-class (label 1) binary F1 at the same
+saved probability threshold as precision and recall. The Markdown classification
+comparison includes F1. The overall paper table shows Method, ROC AUC, F1, AP,
+Recall, MAE, cluster count, mean cluster size and end-to-end time, with provenance
+columns retained in Parquet. AP is average precision. Each private row matches the
+saved winning configuration and the explicitly requested GDPR reference scenario.
+Missing or duplicate utility keys are errors; failed evaluations retain their
+reason and null metric cells (`--` in LaTeX).
+
+To refresh existing results without retraining, run the evaluation-stage command:
+
+```bash
+./.venv/bin/python -m cluster_representation --config config/default.yml --csv data/input/taiwan.csv --run-name taiwan --step refresh_classification_results
+./.venv/bin/python -m cluster_representation.paper_tables --run-dir artifacts/csv/taiwan/taiwan
+```
+
+The refresh stage recovers missing F1 from saved labels/probabilities or saved
+confusion counts at the recorded threshold, updates utility JSON and classification
+exports, and does not refit or impute. If recovery inputs are unavailable it names
+the affected key and requests `--step classification_benchmark`. The paper command
+continues to read only JSON summaries; it never calculates F1 from predictions.
+
+
+### Overall comparison at the final GDPR scenario
+
+The shared report labels are CC (constrained K-means), CCC (constrained
+co-clustering), and RCCC (robust constrained co-clustering). Stored method IDs
+remain unchanged. Parquet retains `method_id` and `method_label` separately.
+
+Overall export uses the final configured GDPR scenario (normally `gdpr_100`),
+with the unrestricted baseline and saved winning configuration of each method.
+It produces only `overall_comparison.parquet` and `overall_comparison.txt` under
+`tables/` and `paper/<classifier>/`. The caption and export manifest record the
+scenario. Obsolete scenario-specific overall files, Markdown and journal aliases
+are removed when regenerating. Consent sensitivity still covers its configured
+rates. Neither configurations nor scenarios are ranked using test utility.
+
+```bash
+./.venv/bin/python -m cluster_representation.paper_tables --run-dir artifacts/csv/taiwan/taiwan
+```

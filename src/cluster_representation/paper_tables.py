@@ -20,6 +20,7 @@ def _error(run_dir, stage, message):
 
 
 from . import progress
+from .display_labels import METHOD_LABELS
 
 
 def _load(run_dir):
@@ -51,7 +52,7 @@ def _one(run_dir, stage, records, description):
 def _require(run_dir, stage, record, fields):
     missing = [field for field in fields if field not in record]
     if missing:
-        _error(run_dir, stage, "missing persisted fields {} for {}".format(missing, record.get("configuration_id", record.get("scenario", "record"))))
+        _error(run_dir, stage, "missing persisted fields {} for key=(run={}, method={}, configuration={}, classifier={}, scenario={})".format(missing, record.get("run_id"), record.get("method"), record.get("configuration_id"), record.get("classifier"), record.get("scenario")))
 
 
 def _escape(value):
@@ -102,10 +103,12 @@ def build_tables(run_dir, classifier_filter=None, reference_scenario=None, rates
     documents = _load(run_dir)
     metadata = documents["run"]
     saved_config = metadata.get("report_config", {})
-    reference_scenario = reference_scenario or saved_config.get("reference_scenario")
-    if reference_scenario is None:
-        raise ValueError("An overall reference scenario is required: --reference-scenario gdpr_40 or saved run.report_config.reference_scenario")
-    rates = rates if rates is not None else saved_config.get("consent_rates", [10, 20, 40, 60, 80, 100])
+    saved_scenarios = sorted({row["scenario"] for row in documents["consent"]["records"]}, key=lambda value: int(value.rsplit("_", 1)[1]))
+    scenario_by_rate = {int(value.rsplit("_", 1)[1]): value for value in saved_scenarios}
+    scenario_rates = sorted(scenario_by_rate)
+    rates = rates if rates is not None else [rate for rate in saved_config.get("consent_rates", [10, 20, 40, 60, 80, 100]) if rate in scenario_by_rate]
+    if not rates:
+        rates = [rate for rate in scenario_rates if rate > 0]
     if not rates or len(set(rates)) != len(rates) or any(not isinstance(rate, int) or rate < 1 or rate > 100 for rate in rates):
         raise ValueError("Displayed NC rates must be unique integers in [1,100]")
     candidates = sorted(documents["clustering"]["records"], key=lambda row: (row["method"], row["m"], row.get("p") or 0))
@@ -116,7 +119,7 @@ def build_tables(run_dir, classifier_filter=None, reference_scenario=None, rates
     selected = {}
     for method in methods:
         selected[method] = _one(run_dir, "train_model", [row for row in candidates if row["method"] == method and row.get("selected") == 1], "persisted selected configuration for " + method)
-    labels = metadata.get("method_labels", {})
+    labels = dict(metadata.get("method_labels", {}), **METHOD_LABELS)
     def display(method):
         label = labels.get(method, method)
         return label + " (" + method + ")" if sum(labels.get(item, item) == label for item in methods) > 1 else label
@@ -130,19 +133,21 @@ def build_tables(run_dir, classifier_filter=None, reference_scenario=None, rates
     plans = []
     for classifier in classifiers:
         utility = [row for row in utilities if row["classifier"] == classifier]
-        baseline = _one(run_dir, "classification_benchmark", [row for row in utility if row["scenario"] == "baseline"], "baseline for " + classifier)
+        baseline = _one(run_dir, "classification_benchmark", [row for row in utility if row["scenario"] == "baseline" and row["method"] == "baseline" and row["configuration_id"] == "baseline"], "key=(run={}, classifier={}, method=baseline, configuration=baseline, scenario=baseline)".format(metadata["run_id"], classifier))
         for row in utility:
-            _require(run_dir, "classification_benchmark", row, METRICS + ("recall_threshold", "status", "test_cohort_sha256", "test_labels_sha256"))
+            _require(run_dir, "classification_benchmark", row, METRICS + ("dataset_id", "run_id", "recall_threshold", "status", "test_cohort_sha256", "test_labels_sha256"))
+            if row["dataset_id"] != metadata["dataset_id"] or row["run_id"] != metadata["run_id"]:
+                _error(run_dir, "classification_benchmark", "utility identity mismatch key=(dataset={}, run={}, method={}, configuration={}, classifier={}, scenario={})".format(row["dataset_id"], row["run_id"], row["method"], row["configuration_id"], classifier, row["scenario"]))
             if row["test_cohort_sha256"] != baseline["test_cohort_sha256"] or row["test_labels_sha256"] != baseline["test_labels_sha256"] or row["test_rows"] != baseline["test_rows"]:
                 _error(run_dir, "classification_benchmark", "baseline and privacy rows do not share the same held-out cohort and labels")
         for candidate in candidates:
-            for rate in range(10, 101, 10):
-                _one(run_dir, "classification_benchmark", [row for row in utility if row["configuration_id"] == candidate["configuration_id"] and row.get("nominal_nc_percent") == rate], "recorded outcome for {} NC={} classifier={}".format(candidate["configuration_id"], rate, classifier))
+            for rate in scenario_rates:
+                _one(run_dir, "classification_benchmark", [row for row in utility if row["method"] == candidate["method"] and row["configuration_id"] == candidate["configuration_id"] and row["scenario"] == scenario_by_rate[rate]], "key=(run={}, classifier={}, method={}, configuration={}, scenario=gdpr_{})".format(metadata["run_id"], classifier, candidate["method"], candidate["configuration_id"], rate))
         chosen = [baseline]
         for method in methods:
             configuration = selected[method]["configuration_id"]
-            for rate in range(10, 101, 10):
-                chosen.append(_one(run_dir, "classification_benchmark", [row for row in utility if row["configuration_id"] == configuration and row.get("nominal_nc_percent") == rate], "{} NC={} classifier={}".format(configuration, rate, classifier)))
+            for rate in scenario_rates:
+                chosen.append(_one(run_dir, "classification_benchmark", [row for row in utility if row["method"] == method and row["configuration_id"] == configuration and row["scenario"] == scenario_by_rate[rate]], "key=(run={}, classifier={}, method={}, configuration={}, scenario=gdpr_{})".format(metadata["run_id"], classifier, method, configuration, rate)))
         privacy = {row["configuration_id"]: row for row in documents["privacy"]["records"]}
         times = {(row["classifier"], row["configuration_id"], row["scenario"]): row for row in documents["scalability"]["records"]}
         representation = {(row["classifier"], row["configuration_id"], row["scenario"]): row for row in documents["representation"]["records"]}
@@ -169,6 +174,10 @@ def build_tables(run_dir, classifier_filter=None, reference_scenario=None, rates
                 counts = consent[row["scenario"]]
                 if counts["test_rows"] != row["test_rows"] or counts["nonconsenting_test_rows"] != row["nonconsenting_rows"]:
                     _error(run_dir, "classification_benchmark", "utility and consent populations do not match")
+            row = dict(row)
+            if row["status"] != "success":
+                for metric in METRICS:
+                    row[metric] = None
             record = dict(row, method_label="Baseline" if is_baseline else display(method),
                 nc_percent=row["nominal_nc_percent"], mae=quality.get("pooled_mae"),
                 mae_reason="unrestricted_baseline_no_replacement" if is_baseline else quality.get("reason"),
@@ -183,16 +192,25 @@ def build_tables(run_dir, classifier_filter=None, reference_scenario=None, rates
                 for feature in [dict(feature="pooled", mae=quality.get("pooled_mae"), partial_coverage_mae=quality.get("partial_coverage_mae"), eligible_cells=quality["eligible_cells"], covered_cells=quality["covered_cells"], status=quality["status"], units=quality["units"])] + quality["per_feature"]:
                     rep_rows.append(dict(record, **{name: value for name, value in feature.items()}))
             if row["status"] != "success":
-                notes.append("Failed {} {}: {}".format(config_id, row["scenario"], row.get("failure_reason")))
+                progress.logger.warning("Failed utility key=(run=%s, classifier=%s, method=%s, configuration=%s, scenario=%s): %s", metadata["run_id"], classifier, method, config_id, row["scenario"], row.get("failure_reason"))
+                notes.append("Failed key=(run={}, classifier={}, method={}, configuration={}, scenario={}): {}".format(metadata["run_id"], classifier, method, config_id, row["scenario"], row.get("failure_reason")))
         selection_rows = []
         for row in candidates:
             selection_rows.append(dict(row, method_label=display(row["method"]), **row["metrics"]))
             if row.get("reason") or row.get("exclusions"):
                 notes.append("Candidate {}: {} {}".format(row["configuration_id"], row.get("reason") or "", "; ".join(row.get("exclusions", []))))
+        privacy_settings = metadata["records"][0].get("privacy", {})
+        configured = ["{}_{}".format(privacy_settings.get("prefix", "gdpr"), value) for value in range(privacy_settings["start_percent"], privacy_settings["end_percent"] + 1, privacy_settings["step_percent"])]
+        final_scenario = configured[-1]
+        if final_scenario not in saved_scenarios:
+            _error(run_dir, "classification_benchmark", "last configured scenario is not saved: " + final_scenario)
+        if reference_scenario is not None and reference_scenario != final_scenario:
+            raise ValueError("Overall comparison uses last configured scenario {}; requested {}".format(final_scenario, reference_scenario))
         overall = [detail[0]]
         for method in methods:
-            reference = [row for row in detail if row["method"] == method and row["scenario"] == reference_scenario]
-            overall.append(_one(run_dir, "classification_benchmark", reference, "overall reference {} for {}".format(reference_scenario, method)))
+            key = "key=(dataset={}, run={}, classifier={}, method={}, configuration={}, scenario={})".format(metadata["dataset_id"], metadata["run_id"], classifier, method, selected[method]["configuration_id"], final_scenario)
+            overall.append(_one(run_dir, "classification_benchmark", [row for row in detail if row["method"] == method and row["configuration_id"] == selected[method]["configuration_id"] and row["scenario"] == final_scenario], key))
+        overall_plans = [("overall_comparison", overall, final_scenario)]
         sensitivity = [detail[0]] + [row for method in methods for rate in rates for row in detail[1:] if row["method"] == method and row["nc_percent"] == rate]
         for method in methods:
             if len([row for row in sensitivity[1:] if row["method"] == method]) != len(rates):
@@ -203,19 +221,68 @@ def build_tables(run_dir, classifier_filter=None, reference_scenario=None, rates
         compact = [("method_label", "Method"), ("ap", "AP"), ("f1", "F1"), ("mae", "MAE"), ("cluster_count", r"$|G|$"), ("mean_cluster_size", r"$\bar{k}$"), ("end_to_end_test_seconds", "Time (s)")]
         definitions = [
             ("clustering_selection", selection_rows, [("method_label", "Method"), ("m", "$m$"), ("p", "$p$"), ("silhouette", "Silhouette"), ("davies_bouldin", "DB"), ("calinski_harabasz", "CH"), ("selection_score", "Score"), ("selected", "Selected"), ("status", "Status")], "Clustering validation. All candidates are shown. Bold rows are saved winners under validation selection or explicit fixed configurations. Test utility is never used.", "tab:clustering_selection", True),
-            ("predictive_utility", detail, [("method_label", "Method"), ("nc_percent", "NC"), ("roc_auc", "ROC AUC"), ("ap", "AP"), ("precision", "Precision"), ("recall", "Recall"), ("f1", "F1"), ("accuracy", "Accuracy"), ("recall_threshold", "Threshold"), ("status", "Status")], common_caption + "All ten nominal non-consent rates are shown.", "tab:predictive_utility", False),
+            ("predictive_utility", detail, [("method_label", "Method"), ("nc_percent", "NC"), ("roc_auc", "ROC AUC"), ("ap", "AP"), ("precision", "Precision"), ("recall", "Recall"), ("f1", "F1"), ("accuracy", "Accuracy"), ("recall_threshold", "Threshold"), ("status", "Status")], common_caption + "All saved nominal non-consent rates are shown.", "tab:predictive_utility", False),
             ("representation_quality", rep_rows, [("method_label", "Method"), ("nc_percent", "NC"), ("feature", "Feature"), ("mae", "MAE"), ("partial_coverage_mae", "Partial MAE"), ("eligible_cells", "Eligible"), ("covered_cells", "Covered"), ("status", "Coverage")], "Representation error over restricted transactional cells in original feature units. Partial-coverage MAE is separate from complete-scenario MAE.", "tab:representation_quality", False),
             ("privacy_preservation", privacy_rows, [("method_label", "Method"), ("nc_percent", "NC"), ("cluster_count", r"$|G|$"), ("mean_cluster_size", r"$\bar{k}$"), ("minimum_cluster_size", "Minimum"), ("configured_minimum", "Required"), ("cardinality_status", "Cardinality")], "Fitted training-customer aggregation. The same fitted clusters are reused for every scenario; minimum size checks cardinality.", "tab:privacy_preservation", False),
             ("scalability", timing_rows, [("method_label", "Method"), ("nc_percent", "NC"), ("cluster_fit_seconds", "Cluster fit (s)"), ("replacement_seconds", "Replacement (s)"), ("classifier_score_seconds", "Classifier (s)"), ("end_to_end_test_seconds", "End-to-end (s)"), ("test_rows", "Rows"), ("status", "Status")], common_caption + "Separate fitted-cluster, replacement and classifier scoring times.", "tab:scalability", False),
-            ("overall_comparison", overall, compact, common_caption + "Private methods use the common reference scenario {}. MAE covers restricted transactional cells in original units.".format(reference_scenario), "tab:overall_comparison", False),
+
             ("consent_sensitivity", sensitivity, compact[:1] + [("nc_percent", "NC")] + compact[1:], common_caption + "Nominal non-consent rates are shown; the unrestricted baseline appears once at 0 percent.", "tab:consent_analysis", False),
         ]
+        for name, overall, scenario in overall_plans:
+            columns = [("method_label", "Method"), ("roc_auc", "ROC AUC"), ("f1", "F1"), ("ap", "AP"), ("recall", "Recall"), ("nc_percent", r"NC (\%)"), ("mae", "MAE"), ("cluster_count", r"$|G|$"), ("mean_cluster_size", "Average Cluster Size"), ("end_to_end_test_seconds", "Time (s)")]
+            caption = common_caption + "Saved winning configurations at the last configured GDPR scenario {}. No scenario or configuration is selected using held-out utility.".format(scenario)
+            definitions.append((name, overall, columns, caption, "tab:" + name, False))
         for name, records, columns, caption, label, bold in definitions:
             frame = pd.DataFrame(records)
+            frame["method_id"] = frame["method"]
+            if name.startswith("overall_comparison"):
+                visible = [key for key, _ in columns]
+                frame = frame[visible + [key for key in frame if key not in visible]]
             if name == "clustering_selection":
                 frame["selected"] = frame["selected"].astype("int64")
             plans.append((classifier, name, frame, _latex(frame, columns, caption, label, common_notes + (selection_notes if name == "clustering_selection" else []), bold)))
-    return plans, dict(reference_scenario=reference_scenario, displayed_rates=rates, classifiers=classifiers, source="versioned persisted JSON summaries only", run_id=metadata["run_id"], dataset_id=metadata["dataset_id"])
+    return plans, dict(reference_scenario=final_scenario, overall_scenario=final_scenario, overall_mode="last_configured_scenario", method_labels=labels, overall_tables=[name for _, name, _, _ in plans if name.startswith("overall_comparison")], displayed_rates=rates, classifiers=classifiers, source="versioned persisted JSON summaries only", run_id=metadata["run_id"], dataset_id=metadata["dataset_id"])
+
+
+OVERALL_COLUMNS = [("method_label", "Method"), ("roc_auc", "ROC AUC"), ("f1", "F1"),
+    ("ap", "AP"), ("recall", "Recall"), ("nc_percent", "NC (%)"), ("mae", "MAE"), ("cluster_count", r"\|G\|"),
+    ("mean_cluster_size", "Average Cluster Size"), ("end_to_end_test_seconds", "Time (s)")]
+
+
+
+def _clean_overall(folder):
+    """Remove only obsolete files generated by earlier overall exporters."""
+    if not folder.exists():
+        return
+    for path in folder.iterdir():
+        if path.is_file() and (path.name.startswith("overall_comparison") or path.name.startswith("journal_overall_comparison")) and path.name not in {"overall_comparison.parquet", "overall_comparison.txt"}:
+            path.unlink()
+
+
+def _write_overall_plans(run_dir, plans, manifest):
+    root = Path(run_dir) / "tables"
+    for classifier, name, frame, latex in plans:
+        if name != "overall_comparison":
+            continue
+        folder = root if len(manifest["classifiers"]) == 1 else root / classifier
+        folder.mkdir(parents=True, exist_ok=True)
+        _clean_overall(folder)
+        frame.to_parquet(folder / "overall_comparison.parquet", index=False)
+        (folder / "overall_comparison.txt").write_text(latex)
+        progress.log("Saved overall comparison Parquet and LaTeX | %s", folder)
+    _clean_overall(root)
+    for folder in root.iterdir():
+        if folder.is_dir():
+            _clean_overall(folder)
+            if len(manifest["classifiers"]) == 1 and folder.name in manifest["classifiers"]:
+                for name in ("overall_comparison.parquet", "overall_comparison.txt"):
+                    (folder / name).unlink(missing_ok=True)
+
+
+def refresh_overall(run_dir, classifier_filter=None, reference_scenario=None):
+    plans, manifest = build_tables(run_dir, classifier_filter, reference_scenario)
+    _write_overall_plans(run_dir, plans, manifest)
+    return "tables/overall_comparison.parquet"
 
 
 def export(run_dir, classifier_filter=None, reference_scenario=None, rates=None, output_dir=None):
@@ -226,11 +293,14 @@ def export(run_dir, classifier_filter=None, reference_scenario=None, rates=None,
         safe = classifier if classifier.replace("_", "").replace("-", "").isalnum() else hashlib.sha256(classifier.encode()).hexdigest()[:16]
         folder = destination / safe
         folder.mkdir(parents=True, exist_ok=True)
+        _clean_overall(folder)
         with progress.operation("Write table " + name):
             frame.to_parquet(folder / (name + ".parquet"), index=False)
             progress.log("Saved Parquet | %s", folder / (name + ".parquet"))
             (folder / (name + ".txt")).write_text(latex)
             progress.log("Saved LaTeX | %s", folder / (name + ".txt"))
+    if output_dir is None:
+        _write_overall_plans(run_dir, plans, manifest)
     destination.mkdir(parents=True, exist_ok=True)
     (destination / "export_manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return destination
@@ -240,7 +310,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Export paper tables from persisted JSON summaries only")
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--classifier", action="append", help="Optional classifier filter; repeat to select multiple")
-    parser.add_argument("--reference-scenario", help="Required unless saved in run.report_config, e.g. gdpr_40")
+    parser.add_argument("--scenario", "--reference-scenario", dest="reference_scenario", help="Optional validation of the final scenario; overall always uses the last configured GDPR scenario")
     parser.add_argument("--rates", type=int, nargs="+", default=None)
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args(argv)

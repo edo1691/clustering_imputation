@@ -10,7 +10,7 @@ from .robust_support import ROBUST_MODELS, ClusterPair, search_candidates, uses_
 
 SCHEMA_VERSION = 1
 DIRECTORY = "results/v1"
-METHOD_LABELS = {"constrained_kmeans": "CC", "robust_constrained_coclustering": "RCCC", "robust_coclustering": "RCCC", "kmeans": "KMeans", "spectral_coclustering": "Spectral"}
+from .display_labels import METHOD_LABELS
 DEFINITIONS = {
     "notation": {"m": "customer clusters (custom algorithm g)", "p": "feature clusters (custom algorithm m); null for row-only methods"},
     "clustering_validation": {"silhouette": "dimensionless, maximize", "davies_bouldin": "dimensionless ratio, minimize", "calinski_harabasz": "dimensionless variance ratio, maximize", "population": "training customers in the shared fitted preprocessing space", "selection": "equal-weight mean metric ranks, then smaller customer and feature counts; explicit fixed configurations are retained; test utility is never a selection criterion"},
@@ -70,7 +70,7 @@ def run_metadata(config):
         privacy=config["nonconsent"], replacement_when=config["transformation"]["replace_when"],
         classification=config.get("classification", {}))
     return save(config, "run", [record], extra={"metric_definitions": DEFINITIONS,
-        "method_labels": METHOD_LABELS, "method_label_definitions": {"CC": "minimum-size constrained K-means", "RCCC": "custom trimmed Gaussian robust constrained co-clustering"},
+        "method_labels": METHOD_LABELS, "method_label_definitions": {"CC": "minimum-size constrained K-means", "CCC": "constrained co-clustering", "RCCC": "custom trimmed Gaussian robust constrained co-clustering"},
         "report_config": {"reference_scenario": None, "consent_rates": [10, 20, 40, 60, 80, 100]}})
 
 
@@ -116,6 +116,7 @@ def clustering(config, candidates, selection):
         rows.append(dict(method=method, configuration_id=config_id, m=g, p=p,
             actual_m=candidate.get("actual_clusters", metadata.get("n_clusters")), actual_p=actual_p,
             selected=int(selected and candidate.get("status", "success") == "success"), selection_score=decision.get("selection_score"),
+            winning_scenario=selection.get("winning_scenario", selection.get("selected_scenario", decision.get("winning_scenario", decision.get("selected_scenario")))),
             selection_mode=selection.get("selection_mode", "fixed"),
             tie_break_rule="smaller customer count, then smaller feature count" if selection.get("selection_mode") == "auto" else "not_applicable_fixed_selection",
             selection_score_status="available" if decision.get("selection_score") is not None else "unavailable_or_fixed_configuration", metric_ranks=decision.get("metric_ranks"),

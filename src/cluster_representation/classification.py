@@ -14,6 +14,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder
 
 from . import datasets, nonconsent, preprocessing, prototypes, storage
+from .display_labels import display_label
 from . import results as run_results
 from .randomness import generator
 from .robust_support import ROBUST_MODELS, search_candidates, uses_candidate_artifacts
@@ -145,7 +146,7 @@ def _score(labels, probabilities, threshold):
     predicted_positive = int(predicted.sum())
     metrics = {
         "precision": float(precision_score(labels, predicted, zero_division=0)) if predicted_positive else None,
-        "f1": float(f1_score(labels, predicted, zero_division=0)) if positive or predicted_positive else None,
+        "f1": float(f1_score(labels, predicted, average="binary", pos_label=1, zero_division=0)) if positive or predicted_positive else None,
         "accuracy": float(accuracy_score(labels, predicted)),
         "roc_auc": float(roc_auc_score(labels, probabilities)) if len(np.unique(labels)) == 2 else None,
         "ap": float(average_precision_score(labels, probabilities)) if positive else None,
@@ -355,14 +356,7 @@ def run(config):
         training_rows=len(train), test_rows=len(test), seed=settings["seed"], recall_threshold=settings["recall_threshold"],
         assignment_policy="mask first, then saved training imputer and model.predict; never reuse unmasked test assignments",
         imputation_policy="training-cluster medians across numeric classifier predictors", settings=settings))
-    table = ["### Downstream classification benchmark", "", "| Classifier | Scenario | Cluster configuration | ROC AUC | AP | Recall | Status |", "|---|---|---|---|---|---|---|"]
-    for row in rows:
-        values = [row["classifier"], row["scenario"], row["cluster_configuration_id"]]
-        values += ["—" if row[metric] is None else "{:.6f}".format(row[metric]) for metric in ("roc_auc", "ap", "recall")]
-        values.append(row["status"] + (" - " + row["failure_reason"] if row.get("failure_reason") else ""))
-        table.append("| " + " | ".join(values) + " |")
-    from . import reporting
-    reporting._write_report_with_journal(config, "tables/classification_comparison.md", "\n".join(table) + "\n", overwrite_existing=True)
+    _write_comparison(config, rows)
     artifacts = dict(results=result_path, json="classification/results.json", schema="classification/schema.json", curves="classification/precision_recall_curves.parquet", predictions="classification/predictions.parquet", comparison="tables/classification_comparison.md", journal="tables/journal_classification_comparison.tex")
     summary = dict(classifiers=list(settings["classifiers"]), configurations=len(configurations), outcomes=len(rows), expected_outcomes=len(settings["classifiers"]) * (1 + len(configurations) * len(nonconsent.scenario_columns(config))), successful=sum(row["status"] == "success" for row in rows))
     if summary["outcomes"] != summary["expected_outcomes"]:
@@ -404,3 +398,93 @@ def representation_quality(original_evaluation, replacement, row_mask, feature_n
         status="complete" if complete else ("partial" if count else "unavailable"),
         reason=failure_reason if failure_reason else ("no_eligible_cells" if not eligible else (None if complete else "incomplete_replacement")),
         per_feature=features, units="original feature units; pooled value mixes scales")
+
+
+def _write_comparison(config, rows):
+    # Both classification and overall reports consume the persisted utility records.
+    rows = storage.read_json(config, "results/v1/utility.json")["records"]
+    table = ["### Downstream classification benchmark", "", "| Classifier | Scenario | Cluster configuration | ROC AUC | F1 | AP | Recall | Status |", "|---|---|---|---|---|---|---|---|"]
+    for row in rows:
+        configuration_id = row["cluster_configuration_id"]
+        method = row.get("method", configuration_id.split("/", 1)[0])
+        shown_config = display_label(method) + ("/" + configuration_id.split("/", 1)[1] if "/" in configuration_id else "")
+        values = [row["classifier"], row["scenario"], shown_config]
+        values += ["—" if row[metric] is None else "{:.6f}".format(row[metric]) for metric in ("roc_auc", "f1", "ap", "recall")]
+        values.append(row["status"] + (" - " + row["failure_reason"] if row.get("failure_reason") else ""))
+        table.append("| " + " | ".join(values) + " |")
+    from . import reporting
+    reporting._write_report_with_journal(config, "tables/classification_comparison.md", "\n".join(table) + "\n", overwrite_existing=True)
+    from . import paper_tables
+    if (config.artifact_dir / "results/v1/utility.json").exists():
+        paper_tables.refresh_overall(config.artifact_dir)
+
+
+@progress.stage("# Refresh saved classification results")
+def refresh_results(config):
+    """Evaluation-stage recovery from saved predictions, with no model refitting."""
+    from .stages import StageResult
+    path = "results/v1/utility.json"
+    document = storage.read_json(config, path)
+    expected = run_results.context(config)
+    for key in ("dataset_id", "run_id", "split_id", "dataset_fingerprint"):
+        if document.get(key) != expected[key]:
+            raise ValueError("Utility summary {} differs from requested {}: {}".format(key, expected[key], document.get(key)))
+    rows = document["records"]
+    predictions = None
+    recovered = 0
+    for row in rows:
+        if row["status"] != "success":
+            for metric in ("roc_auc", "ap", "precision", "recall", "f1", "accuracy"):
+                row[metric] = row["delta_" + metric] = None
+                row[metric + "_status"] = "unavailable_evaluation_failed"
+            continue
+        if "f1" in row and "f1_status" in row:
+            continue
+        key = (row["run_id"], row["classifier"], row["cluster_configuration_id"], row["scenario"])
+        counts = row.get("confusion_counts", {})
+        if all(name in counts for name in ("tp", "fp", "fn")):
+            if counts.get("threshold", row["recall_threshold"]) != row["recall_threshold"]:
+                raise ValueError("Saved confusion threshold mismatch for {}".format(key))
+            tp, fp, fn = (counts[name] for name in ("tp", "fp", "fn"))
+            if any(not isinstance(value, (int, float)) or value < 0 for value in (tp, fp, fn)):
+                raise ValueError("Invalid saved confusion counts for {}".format(key))
+            denominator = 2 * tp + fp + fn
+            row["f1"] = 2 * tp / denominator if denominator else None
+            row["f1_status"] = "available" if denominator else "unavailable_no_positive_labels_or_predictions"
+        else:
+            if predictions is None:
+                try:
+                    predictions = storage.read_frame(config, "classification/predictions.parquet")
+                except FileNotFoundError as exc:
+                    raise ValueError("Rerun classification_benchmark: no saved predictions or confusion counts for {}".format(key)) from exc
+            selected = predictions
+            for field, value in zip(("run_id", "classifier", "cluster_configuration_id", "scenario"), key):
+                selected = selected.loc[selected[field].eq(value)]
+            id_column = config["dataset"]["id_column"]
+            if (len(selected) != row["test_rows"] or selected[id_column].duplicated().any()
+                    or set(selected["test_cohort_sha256"]) != {row["test_cohort_sha256"]}):
+                raise ValueError("Rerun classification_benchmark: incomplete or duplicated saved predictions for {}".format(key))
+            if not selected["target"].isin([0, 1]).all():
+                raise ValueError("Invalid saved binary labels for {}".format(key))
+            labels = selected["target"].to_numpy(dtype=np.int8)
+            if hashlib.sha256(labels.tobytes()).hexdigest() != row["test_labels_sha256"]:
+                raise ValueError("Saved label order/hash mismatch for {}".format(key))
+            metrics, _, _, _ = _score(labels, selected["probability"].to_numpy(), row["recall_threshold"])
+            row["f1"], row["f1_status"] = metrics["f1"], metrics["f1_status"]
+        row["f1_recovery"] = "evaluation stage from saved predictions or confusion counts at recorded threshold"
+        recovered += 1
+    baselines = {}
+    for row in rows:
+        if row["scenario"] == "baseline":
+            if row["classifier"] in baselines:
+                raise ValueError("Duplicated baseline for run={} classifier={}".format(expected["run_id"], row["classifier"]))
+            baselines[row["classifier"]] = row
+    for row in rows:
+        baseline = baselines[row["classifier"]].get("f1")
+        row["delta_f1"] = row["f1"] - baseline if row.get("f1") is not None and baseline is not None else None
+    storage.write_json(config, path, run_results.clean(document))
+    storage.write_json(config, "classification/results.json", run_results.clean(rows))
+    storage.write_frame(config, "classification/results.parquet", pd.DataFrame(rows))
+    _write_comparison(config, rows)
+    progress.log("Saved utility F1 | recovered=%d | %s", recovered, config.artifact_dir / path)
+    return StageResult("refresh_classification_results", {"utility": path, "comparison": "tables/classification_comparison.md"}, {"recovered_f1": recovered, "evaluations_rerun": 0}, config)

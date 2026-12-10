@@ -1470,3 +1470,8 @@ def migrate_results(config: LoadedConfig) -> StageResult:
     """Adapt legacy JSON values and identify experiment stages needing reruns."""
     summary = run_results.migrate(config)
     return StageResult("migrate_results", {"summary": "results/v1/migration.json"}, summary, config)
+
+
+def refresh_classification_results(config: LoadedConfig) -> StageResult:
+    from .classification import refresh_results
+    return refresh_results(config)

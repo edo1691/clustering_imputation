@@ -104,7 +104,7 @@ def test_robust_pipeline_preserves_alignment_scenarios_and_outputs(small_config_
         retained = output["gdpr"].eq(0)
         np.testing.assert_allclose(output.loc[retained, columns["feature"].tolist()], test.loc[retained, columns["feature"].tolist()])
     for report in ("cluster_selection_comparison", "overall_comparison", "feature_evaluation"):
-        assert model_name in (config.artifact_dir / "tables" / (report + ".md")).read_text()
+        assert "RCCC" in (config.artifact_dir / "tables" / (report + ".md")).read_text()
     overall = (config.artifact_dir / "tables/overall_comparison.md").read_text()
     assert "N MAE" in overall and "| MAE |" not in overall
 

@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from . import nonconsent, storage, transformation
+from .display_labels import display_label
 from .config import LoadedConfig
 from .robust_support import uses_candidate_artifacts
 from .robust_support import ROBUST_MODELS, ClusterPair, candidate_from_record
@@ -192,7 +193,11 @@ def combined_evaluation_report(config: LoadedConfig) -> pd.DataFrame:
 def export_overall_comparison(
     config: LoadedConfig, metrics: Mapping[str, Any]
 ) -> str:
-    """Write each configured non-consent scenario as a row in Markdown."""
+    """Use saved predictive results when available; retain reconstruction-only reports otherwise."""
+    from . import paper_tables
+    if (config.artifact_dir / "results/v1/utility.json").exists():
+        paper_tables.refresh_overall(config.artifact_dir)
+        return ""
     if "n_clusters" not in metrics:
         raise ValueError("Overall comparison metrics are missing n_clusters")
 
@@ -214,7 +219,7 @@ def export_overall_comparison(
         scenarios.append((percent, scenario_results[scenario_name]))
     scenarios.sort(key=lambda item: item[0])
 
-    method = "{} (g={}, m={})".format(model_name, cluster_count, metrics["requested_column_clusters"]) if model_name in ROBUST_MODELS else "{} (k={})".format(model_name, cluster_count)
+    method = "{} (g={}, m={})".format(display_label(model_name), cluster_count, metrics["requested_column_clusters"]) if model_name in ROBUST_MODELS else "{} (k={})".format(display_label(model_name), cluster_count)
     rows = []
     for percent, scenario_metrics in scenarios:
         values = [
@@ -267,7 +272,7 @@ def export_feature_evaluation(
     model_name = config.model_config["name"]
     if "n_clusters" not in metrics:
         raise ValueError("Feature evaluation metrics are missing n_clusters")
-    method = "{} (g={}, m={})".format(model_name, metrics["n_clusters"], metrics["requested_column_clusters"]) if model_name in ROBUST_MODELS else "{} (k={})".format(model_name, metrics["n_clusters"])
+    method = "{} (g={}, m={})".format(display_label(model_name), metrics["n_clusters"], metrics["requested_column_clusters"]) if model_name in ROBUST_MODELS else "{} (k={})".format(display_label(model_name), metrics["n_clusters"])
     scenarios = metrics.get("scenarios", {})
     feature_stds = (
         metrics.get("training_feature_scales", {}).get("feature_stds", {})
@@ -352,7 +357,11 @@ def export_multi_model_comparisons(
 ) -> Dict[str, str]:
     """Combine the per-model Markdown tables produced during this run."""
     outputs = {}
-    if overall_reports:
+    from . import paper_tables
+    saved_overall = (config.artifact_dir / "results/v1/utility.json").exists()
+    if saved_overall:
+        outputs["overall_comparison"] = paper_tables.refresh_overall(config.artifact_dir)
+    elif overall_reports:
         content = _merge_model_markdown_tables(
             overall_reports,
             "| Method | NC (%) |",
@@ -392,7 +401,7 @@ def export_multi_model_comparisons(
         )
         outputs["feature_evaluation"] = _FEATURE_EVALUATION_PATH
     outputs.update({"journal_" + key: _journal_report_path(path)
-                    for key, path in list(outputs.items())})
+                    for key, path in list(outputs.items()) if path.endswith(".md")})
     return outputs
 
 
@@ -412,9 +421,10 @@ def export_saved_evaluation_reports(config: LoadedConfig) -> Dict[str, str]:
         metrics = storage.read_json(model_config, metrics_path)
         overall_path = export_overall_comparison(model_config, metrics)
         feature_path = export_feature_evaluation(model_config, metrics)
-        overall_reports.append(
-            (config.artifact_dir / overall_path).read_text(encoding="utf-8")
-        )
+        if overall_path:
+            overall_reports.append(
+                (config.artifact_dir / overall_path).read_text(encoding="utf-8")
+            )
         feature_reports.append(
             (config.artifact_dir / feature_path).read_text(encoding="utf-8")
         )
@@ -500,12 +510,14 @@ def export_cluster_selection_comparison(
     for method, _ in configuration_groups:
         group_counts[method] = group_counts.get(method, 0) + 1
     for record in records:
+        record["method_id"] = record["method"]
+        record["method_label"] = display_label(record["method"])
         if group_counts[record["method"]] > 1:
             record["display_method"] = "{} [{}]".format(
-                record["method"], record["configuration_label"]
+                display_label(record["method"]), record["configuration_label"]
             )
         else:
-            record["display_method"] = record["method"]
+            record["display_method"] = display_label(record["method"])
 
     _mark_metric_winners(records, "silhouette", maximize=True)
     _mark_metric_winners(records, "davies_bouldin", maximize=False)
