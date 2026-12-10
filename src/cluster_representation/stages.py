@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from . import evaluation
+from . import results as run_results
 from . import generation, nonconsent, preprocessing, prototypes, reporting, splitting
 from . import storage, transformation
 from .config import LoadedConfig
@@ -53,11 +54,18 @@ class StageResult:
         return reporting.display_report(storage.read_json(self.config, metrics_path))
 
 
+from . import progress
+
+
+@progress.stage("# Data Processing")
 def generate_dataset(config: LoadedConfig) -> StageResult:
     config = _require_config(config)
     storage.initialize_run(config)
-    features = generation.generate_features(config)
-    indicators = nonconsent.generate_nonconsent(config)
+    run_results.run_metadata(config)
+    with progress.operation("## Load CSV or generate synthetic data"):
+        features = generation.generate_features(config)
+    with progress.operation("## Prepare non-consent scenarios"):
+        indicators = nonconsent.generate_nonconsent(config, ids=features[config["dataset"]["id_column"]])
     feature_path = "data/features.parquet"
     indicator_path = "data/nonconsent.parquet"
     storage.write_frame(config, feature_path, features)
@@ -70,6 +78,9 @@ def generate_dataset(config: LoadedConfig) -> StageResult:
         [feature_path, indicator_path],
         metadata={
             "n_rows": len(features),
+            "dataset_source": config["dataset"].get("source", "synthetic"),
+            "id_policy": config["dataset"].get("id_policy", "generated_sequential"),
+            "csv_sha256": config["dataset"].get("sha256"),
             "feature_columns": list(features.columns),
             "nonconsent_columns": list(indicators.columns),
             "scenario_counts": {
@@ -87,6 +98,7 @@ def generate_dataset(config: LoadedConfig) -> StageResult:
     )
 
 
+@progress.stage("## Prepare train and test features and indicators")
 def split_dataset(config: LoadedConfig) -> StageResult:
     config = _require_config(config)
     input_paths = ["data/features.parquet", "data/nonconsent.parquet"]
@@ -114,9 +126,11 @@ def split_dataset(config: LoadedConfig) -> StageResult:
         {"generate_dataset": generation_fp},
         dict(result["summary"], seed=config["split"]["seed"]),
     )
+    run_results.consent(config, result["test_indicators"])
     return StageResult("split_dataset", paths, result["summary"], config)
 
 
+@progress.stage("## Fit training preprocessing")
 def fit_preprocessor(config: LoadedConfig) -> StageResult:
     config = _require_config(config)
     split_fp = storage.stage_fingerprint(config, "split_dataset")
@@ -200,6 +214,7 @@ def fit_preprocessor(config: LoadedConfig) -> StageResult:
     )
 
 
+@progress.stage("# Train Clusters")
 def train_model(config: LoadedConfig) -> StageResult:
     config = _require_config(config)
     preprocessor_fp = storage.stage_fingerprint(config, "fit_preprocessor")
@@ -234,13 +249,15 @@ def train_model(config: LoadedConfig) -> StageResult:
     model_config.pop("cluster_search", None)
     model = create_model(model_config)
     fit_started = time.perf_counter()
-    model.fit(fitted_preprocessor.transform(train_features[names]))
+    progress.log("## %s | configuration=fixed | m=%s p=%s", config.model_config["name"], config.model_config["parameters"].get("g", config.model_config["parameters"].get("n_clusters")), config.model_config["parameters"].get("m"))
+    with progress.operation("run={} method={} fixed model fit".format(config["output"]["run_name"], config.model_config["name"])):
+        model.fit(fitted_preprocessor.transform(train_features[names]))
     fit_seconds = time.perf_counter() - fit_started
     model_path = "models/model.joblib"
     metadata_path = "models/metadata.json"
     artifacts = {"model": model_path, "metadata": metadata_path}
     training_artifacts = [model_path, metadata_path]
-    if config.model_config["name"] in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering"}:
+    if config.model_config["name"] in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering"}:
         preprocessing_path = "models/model_preprocessor.joblib"
         column_labels_path = "models/column_labels.parquet"
         storage.write_object(config, preprocessing_path, model.preprocessing_)
@@ -275,6 +292,14 @@ def train_model(config: LoadedConfig) -> StageResult:
         str(int(cluster)): int(count)
         for cluster, count in zip(*np.unique(training_labels, return_counts=True))
     }
+    train_inputs = fitted_preprocessor.transform(train_features[names])
+    metric_seed = config.model_config["parameters"].get("seed", config.model_config["parameters"].get("random_state", config["dataset"]["seed"]))
+    metric_rng = generator(config["dataset"]["seed"] if metric_seed is None else metric_seed, "cluster-search:silhouette")
+    metric_indices = np.sort(metric_rng.choice(len(train_features), size=min(len(train_features), config["evaluation"]["silhouette_sample_size"]), replace=False))
+    with progress.operation("Fixed model training validation"):
+        validation_metrics = evaluation.evaluate_training_candidate(train_inputs, training_labels, metric_indices)
+    metadata["validation_metrics"] = validation_metrics
+    run_results.fixed_clustering(config, metadata, validation_metrics)
     storage.write_json(config, metadata_path, metadata)
     fingerprint = storage.stage_fingerprint(config, "train_model")
     storage.record_stage(
@@ -305,7 +330,7 @@ def _train_cluster_search(
 ) -> StageResult:
     search = config.model_config["cluster_search"]
     model_name = config.model_config["name"]
-    constraints_applicable = model_name in {"constrained_kmeans", "robust_coclustering", "robust_constrained_coclustering"}
+    constraints_applicable = model_name in {"constrained_kmeans", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering"}
     constraints = training_constraints(config.model_config)
     n_train = len(train_features)
     id_column = config["dataset"]["id_column"]
@@ -325,14 +350,17 @@ def _train_cluster_search(
         else None
     )
 
-    for candidate in search_candidates(config):
+    candidates = list(search_candidates(config))
+    progress.log("## %s", model_name)
+    for candidate_number, candidate in enumerate(candidates, 1):
+        progress.log("run=%s method=%s candidate %d/%d | configuration=%s | m=%s p=%s", config["output"]["run_name"], model_name, candidate_number, len(candidates), candidate, getattr(candidate, "g", candidate), getattr(candidate, "m", config.model_config["parameters"].get("m")))
         base = "models/{}/k_{}".format(model_name, candidate)
         paths = {
             "model": base + "/model.joblib",
             "assignments": base + "/train_cluster_assignments.parquet",
             "metadata": base + "/metadata.json",
         }
-        if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering"}:
+        if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering"}:
             paths["column_labels"] = base + "/column_labels.parquet"
             paths["model_preprocessor"] = base + "/model_preprocessor.joblib"
         stage_key = storage.candidate_stage_key(
@@ -389,7 +417,8 @@ def _train_cluster_search(
                 model = create_model(candidate_model_config)
                 started = time.perf_counter()
                 try:
-                    model.fit(train_inputs)
+                    with progress.operation("run={} method={} configuration={} fit".format(config["output"]["run_name"], model_name, candidate)):
+                        model.fit(train_inputs)
                 except (ValueError, RuntimeError) as exc:
                     training_seconds = time.perf_counter() - started
                     candidate_result = _candidate_result(
@@ -427,10 +456,12 @@ def _train_cluster_search(
                         if constraints_applicable
                         else np.array([], dtype=int)
                     )
-                    metrics = evaluation.evaluate_training_candidate(
-                        train_inputs, labels, silhouette_indices
-                    )
+                    with progress.operation("run={} method={} configuration={} validation".format(config["output"]["run_name"], model_name, candidate)):
+                        metrics = evaluation.evaluate_training_candidate(
+                            train_inputs, labels, silhouette_indices
+                        )
                     model_metadata = model.metadata()
+                    model_metadata["training_cluster_sizes"] = {str(int(label)): int(count) for label, count in zip(*np.unique(labels, return_counts=True))}
                     candidate_result = _candidate_result(
                         candidate,
                         status="success",
@@ -477,7 +508,7 @@ def _train_cluster_search(
                     storage.write_object(config, paths["model"], model)
                     storage.write_frame(config, paths["assignments"], assignments)
                     storage.write_json(config, paths["metadata"], candidate_result)
-                    if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering"}:
+                    if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering"}:
                         feature_names = [
                             feature["name"] for feature in config["features"]
                         ]
@@ -505,6 +536,8 @@ def _train_cluster_search(
                         {"fit_preprocessor": preprocessor_fingerprint},
                         candidate_result,
                     )
+        progress.log("Candidate complete | run=%s method=%s configuration=%s | status=%s cached=%s reason=%s", config["output"]["run_name"], model_name, candidate, candidate_result["status"], candidate_exists, candidate_result.get("failure_reason"))
+        progress.log("Validation | configuration=%s silhouette=%s davies_bouldin=%s calinski_harabasz=%s", candidate, candidate_result.get("silhouette_score"), candidate_result.get("davies_bouldin_index"), candidate_result.get("calinski_harabasz_index"))
         rows.append(candidate_result)
         if candidate_result["status"] == "success":
             candidate_artifacts["model_k_{}".format(candidate)] = paths["model"]
@@ -515,6 +548,7 @@ def _train_cluster_search(
                 if key in paths:
                     candidate_artifacts["{}_k_{}".format(key, candidate)] = paths[key]
 
+    progress.log("Validation complete | run=%s method=%s | candidate outcomes=%s", config["output"]["run_name"], model_name, [(row.get("candidate_id", row.get("n_clusters")), row.get("status")) for row in rows])
     comparison = pd.DataFrame(rows)
     search_fingerprint = storage.cluster_search_fingerprint(config)
     comparison_path = "models/{}/search_{}/comparison.parquet".format(
@@ -576,13 +610,19 @@ def _train_cluster_search(
                     constraints, sort_keys=True
                 )
             selection_candidates.append(candidate)
-        selection = evaluation.resolve_cluster_selection(
-            model_name,
-            selection_candidates,
-            search["selected_n_clusters"],
-            constraints,
-            constraints_applicable=constraints_applicable,
-        )
+        try:
+            selection = evaluation.resolve_cluster_selection(
+                model_name,
+                selection_candidates,
+                search["selected_n_clusters"],
+                constraints,
+                constraints_applicable=constraints_applicable,
+            )
+        except ValueError as exc:
+            run_results.clustering(config, rows, dict(selected_n_clusters=None,
+                selection_mode="auto" if search["selected_n_clusters"] == "auto" else "fixed",
+                selection_rule=evaluation.CLUSTER_SELECTION_RULE, candidate_results=[], failure_reason=str(exc)))
+            raise
         storage.write_json(config, selection_path, selection)
         storage.record_stage(
             config,
@@ -598,6 +638,7 @@ def _train_cluster_search(
             },
         )
     candidate_artifacts["selection"] = selection_path
+    run_results.clustering(config, rows, selection)
     selected_k = storage.selected_candidate(config)
     selected_mask = comparison["n_clusters"].eq(selected_k.g if isinstance(selected_k, ClusterPair) else selected_k)
     if isinstance(selected_k, ClusterPair):
@@ -707,7 +748,7 @@ def _require_selected_candidate(config: LoadedConfig, n_clusters: int) -> tuple:
         n_clusters, model_name
     )
     required = [model_path, assignments_path, metadata_path]
-    if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering"}:
+    if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering"}:
         required.extend(
             [
                 "models/{}/k_{}/column_labels.parquet".format(model_name, n_clusters),
@@ -745,6 +786,7 @@ def _require_selected_candidate_prototypes(
     return path
 
 
+@progress.stage("## Build training replacement prototypes")
 def build_prototypes(config: LoadedConfig) -> StageResult:
     config = _require_config(config)
     if uses_candidate_artifacts(config):
@@ -811,7 +853,7 @@ def _build_cluster_search_prototypes(config: LoadedConfig) -> StageResult:
     model_name = config.model_config["name"]
     minimum_size = (
         training_constraints(config.model_config)["min_cluster_size"]
-        if model_name in {"constrained_kmeans", "robust_coclustering", "robust_constrained_coclustering"}
+        if model_name in {"constrained_kmeans", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering"}
         else 1
     )
     artifacts: Dict[str, str] = {"comparison": comparison_path}
@@ -828,7 +870,7 @@ def _build_cluster_search_prototypes(config: LoadedConfig) -> StageResult:
             "train_model", candidate, model_name
         )
         candidate_required = [model_path, assignment_path, metadata_path]
-        if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering"}:
+        if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering"}:
             candidate_required.extend(
                 [
                     "models/{}/k_{}/column_labels.parquet".format(
@@ -945,6 +987,7 @@ def _build_cluster_search_prototypes(config: LoadedConfig) -> StageResult:
     )
 
 
+@progress.stage("## Transform test scenarios")
 def transform_test(config: LoadedConfig) -> StageResult:
     config = _require_config(config)
     selected_k = storage.selected_candidate(config)
@@ -953,6 +996,9 @@ def transform_test(config: LoadedConfig) -> StageResult:
     if selected_k is None:
         prediction_stage_key = "predict_test_clusters"
         prediction_path = "predictions/test_cluster_assignments.parquet"
+        if len(config.models_run) > 1:
+            prediction_stage_key += ":{}:fixed".format(model_name)
+            prediction_path = "predictions/{}/fixed/test_cluster_assignments.parquet".format(model_name)
     else:
         model_stage_id = (
             "k_{}".format(selected_k)
@@ -1168,6 +1214,7 @@ def transform_test(config: LoadedConfig) -> StageResult:
     )
 
 
+@progress.stage("## Evaluate cluster representations")
 def evaluate(config: LoadedConfig) -> StageResult:
     config = _require_config(config)
     if not config["evaluation"]["enabled"]:
@@ -1180,6 +1227,8 @@ def evaluate(config: LoadedConfig) -> StageResult:
         prototype_path = "prototypes/cluster_prototypes.parquet"
         train_record_key = "train_model"
         prediction_record_key = "predict_test_clusters"
+        if len(config.models_run) > 1:
+            prediction_record_key += ":{}:fixed".format(model_name)
         metrics_path = "metrics/results.json"
     else:
         model_path, _, _ = _require_selected_candidate(config, selected_k)
@@ -1298,7 +1347,7 @@ def evaluate(config: LoadedConfig) -> StageResult:
         transform_result.artifacts["test_assignments"],
         *transformed_artifacts,
     ]
-    if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering"}:
+    if model_name in {"spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering"}:
         if selected_k is None:
             artifact_paths.extend(
                 ["models/model_preprocessor.joblib", "models/column_labels.parquet"]
@@ -1409,3 +1458,15 @@ def _ids_fingerprint(values: pd.Series) -> str:
 
     payload = ",".join(str(value) for value in values.tolist())
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def classification_benchmark(config: LoadedConfig) -> StageResult:
+    """Run the enabled benchmark against already saved training artifacts."""
+    from . import classification
+    return classification.run(config)
+
+
+def migrate_results(config: LoadedConfig) -> StageResult:
+    """Adapt legacy JSON values and identify experiment stages needing reruns."""
+    summary = run_results.migrate(config)
+    return StageResult("migrate_results", {"summary": "results/v1/migration.json"}, summary, config)

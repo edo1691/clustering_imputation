@@ -12,6 +12,7 @@ def small_config_path(tmp_path):
         open("config/default.yml", "r", encoding="utf-8")
     )
     source = copy.deepcopy(source)
+    source["classification"] = {"enabled": False}
     source["dataset"]["n_rows"] = 200
     source["features"] = [
         {

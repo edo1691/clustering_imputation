@@ -3,7 +3,8 @@
 from copy import deepcopy
 from typing import NamedTuple
 
-ROBUST_MODELS = {"robust_coclustering", "robust_constrained_coclustering"}
+# Models sharing Gaussian co-clustering parameters and pair-search dispatch.
+ROBUST_MODELS = {"robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering"}
 
 
 class ClusterPair(NamedTuple):

@@ -65,7 +65,7 @@ def test_config_accepts_constrained_coclustering_and_rejects_trimming(
 
     model_config["trimming"] = {"row_fraction": 0.1, "column_fraction": 0.1}
     model_path.write_text(yaml.safe_dump(model_config), encoding="utf-8")
-    with pytest.raises(ConfigurationError, match="unknown key"):
+    with pytest.raises(ConfigurationError, match="Legacy row/column trimming is unsupported"):
         load_config(small_config_path)
 
 

@@ -1,4 +1,4 @@
-"""Synthetic numeric feature generation."""
+"""Dataset generation and CSV ingestion through the shared data stage."""
 
 from typing import Any, Dict, Mapping
 
@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from .randomness import generator
+from .datasets import load_csv_features
 
 
 def generate_features(config: Mapping[str, Any]) -> pd.DataFrame:
@@ -17,6 +18,13 @@ def generate_features(config: Mapping[str, Any]) -> pd.DataFrame:
     normal distribution.
     """
     dataset = config["dataset"]
+    if dataset.get("source", "synthetic") == "csv":
+        features, metadata = load_csv_features(dataset["path"], dataset["id_column"], dataset["delimiter"], target_column=config["classification"]["target_column"] if config.get("classification", {}).get("enabled") else None)
+        if metadata["sha256"] != dataset["sha256"]:
+            raise ValueError("CSV changed after configuration loading; reload the configuration before running")
+        if list(features.columns[1:]) != [feature["name"] for feature in config["features"]]:
+            raise ValueError("CSV features no longer match the configured feature order")
+        return features
     n_rows = int(dataset["n_rows"])
     result: Dict[str, Any] = {
         dataset["id_column"]: np.arange(1, n_rows + 1, dtype=np.int64)

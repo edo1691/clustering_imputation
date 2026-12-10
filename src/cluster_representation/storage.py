@@ -52,7 +52,7 @@ def stage_fingerprint(config: LoadedConfig, stage: str) -> str:
         model_settings = config.model_config
         if (
             model_settings["name"]
-            in {"constrained_kmeans", "spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "kmeans"}
+            in {"constrained_kmeans", "spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering", "kmeans"}
             and uses_candidate_artifacts(config)
         ):
             model_settings = {
@@ -106,7 +106,7 @@ def selected_candidate(config: LoadedConfig) -> Optional[int]:
     search = config.model_config.get("cluster_search")
     if (
         config.model_config["name"]
-        in {"constrained_kmeans", "spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "kmeans"}
+        in {"constrained_kmeans", "spectral_coclustering", "robust_coclustering", "robust_constrained_coclustering", "constrained_coclustering", "kmeans"}
         and search
         and uses_candidate_artifacts(config)
     ):
@@ -258,6 +258,8 @@ def initialize_run(config: LoadedConfig) -> Dict[str, Any]:
         "pyyaml": version("PyYAML"),
         "config_fingerprint": config.fingerprint,
     }
+    if config.get("classification", {}).get("enabled"):
+        environment["xgboost"] = version("xgboost")
     _write_json_metadata(root / "environment.json", environment)
     _write_manifest(config, manifest)
     return manifest

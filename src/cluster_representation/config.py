@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Set
 import yaml
 
 from .models.registry import MODEL_NAMES
+from .datasets import load_csv_features
 from .robust_support import ROBUST_MODELS, normalize_robust_config
 
 
@@ -507,44 +508,6 @@ def _validate_model_config(path: Path) -> Dict[str, Any]:
             "model.constraints.min_cluster_size",
             1,
         )
-    elif name in {"constrained_coclustering", "robust_constrained_coclustering"}:
-        allowed_model_keys = {"name", "parameters", "constraints"}
-        required_model_keys = {"name", "parameters", "constraints"}
-        if name == "robust_constrained_coclustering":
-            allowed_model_keys.add("trimming")
-            required_model_keys.add("trimming")
-        _keys(model, allowed_model_keys, "model configuration")
-        _require(model, required_model_keys, "model configuration")
-        parameters = _mapping(model["parameters"], "model.parameters")
-        _keys(
-            parameters,
-            {"n_row_clusters", "n_column_clusters", "random_state", "max_iter", "n_init"},
-            "model.parameters",
-        )
-        _require(
-            parameters,
-            {"n_row_clusters", "n_column_clusters", "random_state", "max_iter", "n_init"},
-            "model.parameters",
-        )
-        _integer(parameters["n_row_clusters"], "model.parameters.n_row_clusters", 2)
-        _integer(parameters["n_column_clusters"], "model.parameters.n_column_clusters", 1)
-        _integer(parameters["random_state"], "model.parameters.random_state", 0)
-        _integer(parameters["max_iter"], "model.parameters.max_iter", 1)
-        _integer(parameters["n_init"], "model.parameters.n_init", 1)
-        constraints = _mapping(model["constraints"], "model.constraints")
-        _keys(constraints, {"min_row_cluster_size"}, "model.constraints")
-        _require(constraints, {"min_row_cluster_size"}, "model.constraints")
-        _integer(constraints["min_row_cluster_size"], "min_row_cluster_size", 1)
-        if name == "robust_constrained_coclustering":
-            trimming = _mapping(model["trimming"], "model.trimming")
-            _keys(trimming, {"row_fraction", "column_fraction"}, "model.trimming")
-            _require(trimming, {"row_fraction", "column_fraction"}, "model.trimming")
-            for key in ("row_fraction", "column_fraction"):
-                fraction = _number(trimming[key], "model.trimming." + key)
-                if not 0 <= fraction < 1:
-                    raise ConfigurationError(
-                        "model.trimming.{} must be in [0, 1)".format(key)
-                    )
     else:
         raise ConfigurationError("Unsupported model name: {!r}".format(name))
     return model
@@ -564,18 +527,72 @@ def _validate(settings: Any, source_path: Path) -> LoadedConfig:
         "evaluation",
         "pipeline",
         "output",
+        "classification",
     }
     _keys(root, top_keys, "configuration")
-    _require(root, top_keys, "configuration")
+    _require(root, top_keys - {"features", "classification"}, "configuration")
 
     dataset = _mapping(root["dataset"], "dataset")
-    _keys(dataset, {"n_rows", "seed", "id_column"}, "dataset")
-    _require(dataset, {"n_rows", "seed", "id_column"}, "dataset")
-    n_rows = _integer(dataset["n_rows"], "dataset.n_rows", 2)
+    _keys(dataset, {"source", "path", "delimiter", "n_rows", "seed", "id_column"}, "dataset")
+    _require(dataset, {"seed", "id_column"}, "dataset")
     _integer(dataset["seed"], "dataset.seed", 0)
     if not isinstance(dataset["id_column"], str) or not dataset["id_column"]:
         raise ConfigurationError("dataset.id_column must be a non-empty string")
-    _validate_feature_list(root["features"])
+    source = dataset.get("source", "synthetic")
+    if not isinstance(source, str) or source not in {"synthetic", "csv"}:
+        raise ConfigurationError("dataset.source must be synthetic or csv")
+    classification = dict(_mapping(root.get("classification", {}), "classification"))
+    _keys(classification, {"enabled", "target_column", "positive_probability", "recall_threshold", "seed", "identifier_columns", "classifiers"}, "classification")
+    classification.setdefault("enabled", False)
+    classification.setdefault("target_column", "default payment next month" if source == "csv" else "target")
+    classification.setdefault("positive_probability", 0.5)
+    classification.setdefault("recall_threshold", 0.5)
+    classification.setdefault("seed", dataset["seed"])
+    classification.setdefault("identifier_columns", ["ID"])
+    classification.setdefault("classifiers", {"xgboost": {"n_estimators": 100, "max_depth": 4, "learning_rate": 0.1, "n_jobs": 2}})
+    if not isinstance(classification["enabled"], bool):
+        raise ConfigurationError("classification.enabled must be boolean")
+    target_column = classification["target_column"]
+    if not isinstance(target_column, str) or not target_column or target_column == dataset["id_column"]:
+        raise ConfigurationError("classification.target_column must name a target distinct from the ID")
+    for key in ("positive_probability", "recall_threshold"):
+        value = _number(classification[key], "classification." + key)
+        if not 0 <= value <= 1:
+            raise ConfigurationError("classification." + key + " must be in [0, 1]")
+    _integer(classification["seed"], "classification.seed", 0)
+    identifiers = classification["identifier_columns"]
+    if not isinstance(identifiers, list) or any(not isinstance(name, str) for name in identifiers):
+        raise ConfigurationError("classification.identifier_columns must be a list of names")
+    classifiers = _mapping(classification["classifiers"], "classification.classifiers")
+    if not classifiers or set(classifiers) - {"xgboost", "logistic_regression"}:
+        raise ConfigurationError("classification.classifiers currently supports xgboost and logistic_regression")
+    for name, parameters in classifiers.items():
+        _mapping(parameters, "classification.classifiers." + name)
+        if set(parameters) & {"random_state", "seed", "objective"}:
+            raise ConfigurationError("Classifier seed and binary objective are controlled by the benchmark")
+    csv_metadata = None
+    if source == "synthetic":
+        if "path" in dataset or "delimiter" in dataset:
+            raise ConfigurationError("dataset.path and delimiter require dataset.source=csv")
+        _require(dataset, {"n_rows"}, "dataset")
+        n_rows = _integer(dataset["n_rows"], "dataset.n_rows", 2)
+        _require(root, {"features"}, "configuration")
+        _validate_feature_list(root["features"])
+        if classification["enabled"] and target_column in {feature["name"] for feature in root["features"]}:
+            raise ConfigurationError("Synthetic classification target must not share a predictor name")
+    else:
+        _require(dataset, {"path"}, "dataset")
+        if not isinstance(dataset["path"], str) or not dataset["path"]:
+            raise ConfigurationError("dataset.path must be a CSV path")
+        delimiter = dataset.get("delimiter")
+        if delimiter is not None and (not isinstance(delimiter, str) or len(delimiter) != 1):
+            raise ConfigurationError("dataset.delimiter must be one character")
+        csv_path = (source_path.parent / Path(dataset["path"]).expanduser()).resolve()
+        try:
+            csv_features, csv_metadata = load_csv_features(csv_path, dataset["id_column"], delimiter, target_column=target_column if classification["enabled"] else None)
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        n_rows = len(csv_features)
 
     nonconsent = _mapping(root["nonconsent"], "nonconsent")
     _keys(
@@ -679,12 +696,12 @@ def _validate(settings: Any, source_path: Path) -> LoadedConfig:
                 raise ConfigurationError(
                     "n_clusters * min_cluster_size exceeds the expected training row count"
                 )
-        elif model_name == "constrained_coclustering":
+        elif model_name == "constrained_coclustering" and "cluster_search" not in model_config:
             params = model_config["parameters"]
-            minimum = model_config["constraints"]["min_row_cluster_size"]
-            if params["n_row_clusters"] * minimum > n_rows - n_test:
+            minimum = params.get("row_size_min") or 1
+            if params["g"] * minimum > n_rows - n_test:
                 raise ConfigurationError(
-                    "n_row_clusters * min_row_cluster_size exceeds the expected training row count"
+                    "g * row_size_min exceeds the expected training row count"
                 )
         model_configs[model_name] = model_config
         model_config_paths[model_name] = model_path
@@ -747,7 +764,15 @@ def _validate(settings: Any, source_path: Path) -> LoadedConfig:
         raise ConfigurationError("output.overwrite must be boolean")
 
     normalized = copy.deepcopy(dict(root))
-    normalized["output"]["root"] = str((source_path.parent / output["root"]).resolve())
+    normalized["classification"] = classification
+    output_root = (source_path.parent / output["root"]).resolve()
+    if csv_metadata is not None:
+        normalized["dataset"].update({key: value for key, value in csv_metadata.items() if key != "feature_order"})
+        normalized["dataset"]["source"] = "csv"
+        normalized["features"] = [{"name": name} for name in csv_metadata["feature_order"]]
+        namespace = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(csv_metadata["path"]).stem).strip(".") or "dataset"
+        output_root = output_root / "csv" / namespace
+    normalized["output"]["root"] = str(output_root)
     return LoadedConfig(
         normalized,
         source_path,
@@ -759,7 +784,10 @@ def _validate(settings: Any, source_path: Path) -> LoadedConfig:
     )
 
 
-def load_config(path: Any) -> LoadedConfig:
+def load_config(
+    path: Any, *, dataset_source: Optional[str] = None,
+    csv_path: Optional[Any] = None, run_name: Optional[str] = None,
+) -> LoadedConfig:
     """Load and validate YAML, resolving configured paths against its location."""
     source_path = Path(path).expanduser().resolve()
     try:
@@ -769,4 +797,22 @@ def load_config(path: Any) -> LoadedConfig:
         raise ConfigurationError("Cannot read configuration {}: {}".format(source_path, exc))
     except yaml.YAMLError as exc:
         raise ConfigurationError("Invalid YAML in {}: {}".format(source_path, exc))
+    _mapping(contents, "configuration")
+    if dataset_source is not None or csv_path is not None:
+        dataset = contents.setdefault("dataset", {})
+        _mapping(dataset, "dataset")
+        if csv_path is not None:
+            if dataset_source == "synthetic":
+                raise ConfigurationError("--csv cannot be combined with --dataset synthetic")
+            dataset["source"] = "csv"
+            dataset["path"] = str(Path(csv_path).expanduser().resolve())
+        else:
+            dataset["source"] = dataset_source
+            if dataset_source == "synthetic":
+                dataset.pop("path", None)
+                dataset.pop("delimiter", None)
+    if run_name is not None:
+        output = contents.setdefault("output", {})
+        _mapping(output, "output")
+        output["run_name"] = run_name
     return _validate(contents, source_path)

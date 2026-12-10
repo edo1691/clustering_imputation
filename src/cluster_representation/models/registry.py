@@ -3,7 +3,7 @@
 from typing import Any, Dict
 
 from .base import ClusterModel
-from ..robust_support import normalize_robust_config
+from ..robust_support import ROBUST_MODELS, normalize_robust_config
 from .kmeans import KMeansModel
 from .constrained_kmeans import ConstrainedKMeans
 from .constrained_coclustering import ConstrainedCoclustering
@@ -25,9 +25,10 @@ def create_model(model_config: Dict[str, Any]) -> ClusterModel:
     name = model_config["name"]
     if name == "kmeans":
         return KMeansModel(model_config["parameters"])
-    if name in {"robust_coclustering", "robust_constrained_coclustering"}:
+    if name in ROBUST_MODELS:
         normalized = normalize_robust_config(model_config)
-        model = RobustConstrainedCoclustering(normalized["parameters"])
+        model_class = ConstrainedCoclustering if name == "constrained_coclustering" else RobustConstrainedCoclustering
+        model = model_class(normalized["parameters"])
         model.registration_name = name
         if "source_configuration" in normalized:
             model.integration_config_ = normalized["source_configuration"]
@@ -38,16 +39,12 @@ def create_model(model_config: Dict[str, Any]) -> ClusterModel:
         )
     if name == "spectral_coclustering":
         return SpectralCoclusteringModel(model_config["parameters"])
-    if name == "constrained_coclustering":
-        return ConstrainedCoclustering(
-            model_config["parameters"], model_config["constraints"]
-        )
     raise ValueError("No model registered as {!r}".format(name))
 
 
 def training_constraints(model_config: Dict[str, Any]) -> Dict[str, Any]:
     """Translate supported row-size bounds to the pipeline check schema."""
-    if model_config["name"] in {"robust_coclustering", "robust_constrained_coclustering"}:
+    if model_config["name"] in ROBUST_MODELS:
         parameters = algorithm_parameters(model_config)
         return {
             "min_cluster_size": 1 if parameters.get("row_size_min") is None else parameters["row_size_min"],
@@ -58,6 +55,6 @@ def training_constraints(model_config: Dict[str, Any]) -> Dict[str, Any]:
 
 def algorithm_parameters(model_config: Dict[str, Any]) -> Dict[str, Any]:
     """Map the legacy template configuration to equivalent algorithm arguments."""
-    if model_config["name"] in {"robust_coclustering", "robust_constrained_coclustering"}:
+    if model_config["name"] in ROBUST_MODELS:
         return normalize_robust_config(model_config)["parameters"]
     return dict(model_config["parameters"])

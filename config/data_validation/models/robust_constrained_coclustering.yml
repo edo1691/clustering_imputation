@@ -1,0 +1,11 @@
+name: robust_constrained_coclustering
+parameters:
+  g: 5
+  m: 2
+  seed: 12345
+  n_init: 2
+  iter_max: 50
+  max_init: 4
+  c: 100
+  row_size_min: 100
+  trim_lvl: 0.0

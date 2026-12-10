@@ -52,6 +52,7 @@ preprocessing:
 models:
   run:
     - constrained_kmeans
+    - constrained_coclustering
     - robust_constrained_coclustering
 
 prototypes:
@@ -78,3 +79,16 @@ output:
   root: ../artifacts
   run_name: example_run
   overwrite: true
+
+classification:
+  enabled: true
+  positive_probability: 0.5
+  recall_threshold: 0.5
+  seed: 12345
+  identifier_columns: [ID]
+  classifiers:
+    xgboost:
+      n_estimators: 100
+      max_depth: 4
+      learning_rate: 0.1
+      n_jobs: 2

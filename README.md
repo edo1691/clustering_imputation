@@ -551,3 +551,272 @@ Davies--Bouldin, Calinski--Harabasz, Selection score, Selected, Training time,
 and Status. Failed and excluded pairs remain visible with reasons. Overall
 and feature reports identify the selected pair and keep their existing NC
 metrics and MAE conventions.
+
+
+## Dataset inputs
+
+Synthetic generation remains the default. Existing configurations and commands
+continue to use their configured `ft_1`, `ft_2`, ... distributions.
+
+Select a CSV through the normal CLI. CLI CSV paths resolve from the current
+working directory. Use `--run-name` to name the run.
+
+```bash
+./.venv/bin/python -m cluster_representation --config config/default.yml --csv data/input/taiwan.csv --run-name taiwan_run
+```
+
+CSV input can also be configured in YAML. YAML CSV paths resolve relative to the
+configuration file, matching the existing path convention. `dataset.seed` drives
+the existing privacy simulation, and `split.seed` retains its existing split
+behavior. The file's actual row count replaces synthetic `dataset.n_rows`.
+Synthetic feature distribution definitions are ignored in CSV mode, and the
+`features` section may be omitted.
+
+```yaml
+dataset:
+  source: csv
+  path: ../data/input/taiwan.csv
+  seed: 12345
+  id_column: id_row
+  # Optional when automatic delimiter detection is insufficient.
+  delimiter: ";"
+```
+
+CSV files use UTF-8, with common comma, semicolon, tab, and pipe delimiters
+detected automatically. Source columns are selected when their names start
+with `pay_amt` or `bill_`, case-insensitively. Original names and file order
+are preserved. Selected columns must be numeric, with missing values handled
+by the existing training-fitted median imputer. No matching columns produces
+an error naming the required prefixes. Other columns, including a target,
+are excluded from model fitting, replacement, and the feature artifacts.
+The saved schema and fitted preprocessor enforce the selected order on test
+and future assignment inputs.
+
+A valid existing `id_row` is retained as CSV text, preserving leading zeros.
+If it is absent, duplicated, or missing values, stable sequential IDs are
+assigned to every record in file order before privacy simulation or splitting.
+The ID policy and source SHA-256 are recorded in resolved configuration and
+stage metadata. The source must retain its row order for generated IDs and
+privacy assignments to remain reproducible. Source changes after configuration
+loading are rejected before generation.
+
+The existing privacy generator produces binary indicators with `1` denoting
+non-consent. It retains the configured nested or independent sampling rule,
+component-derived seeds, and floor counts. With default settings it creates
+`gdpr_10` through `gdpr_100`, with exactly `floor(n * percent / 100)` ones in
+the full dataset. Random train/test partitions can have different scenario
+proportions. Flags retain the same IDs and row order as the corresponding
+feature records, including IDs originally supplied in the CSV.
+
+Artifacts retain the existing names and schemas under the run directory.
+
+- `data/features.parquet` and `data/nonconsent.parquet`
+- `data/train_features.parquet` and `data/train_indicators.parquet`
+- `data/test_features.parquet` and `data/test_indicators.parquet`
+- Saved preprocessing, models, assignments, replacement medians, scenario
+  outputs, metrics, and Markdown/journal tables in their existing locations
+
+CSV runs are namespaced automatically under
+`<output.root>/csv/<CSV filename stem>/<output.run_name>`. Synthetic runs retain
+`<output.root>/<output.run_name>`. Input content hashes participate in dataset,
+preprocessing, training, and downstream artifact fingerprints.
+
+A separate reproducible validation profile is supplied so these runs do not
+alter the main model search configuration. It uses fixed `g=5`, `m=2`, two
+initialisations, `iter_max=50`, `max_init=4`, `c=100`, `row_size_min=100`, and
+`trim_lvl=0`, with seeds 12345 and the normal 80/20 split. The custom algorithm
+source and existing out-of-sample procedure are unchanged. The profile uses
+1,000 synthetic rows; CSV mode reads every input record.
+
+Run the full Taiwan file and the synthetic smoke test from the repository root.
+
+```bash
+./.venv/bin/python -m cluster_representation --config config/data_validation/pipeline.yml --csv data/input/taiwan.csv --run-name taiwan_csv_validation
+./.venv/bin/python -m cluster_representation --config config/data_validation/pipeline.yml --dataset synthetic --run-name synthetic_dataset_smoke
+```
+
+These write to `artifacts/csv/taiwan/taiwan_csv_validation/` and
+`artifacts/synthetic_dataset_smoke/`. Repeating a validation command refreshes
+its own run directory. To use the full configured model search instead, use
+`config/default.yml` with the same dataset flags. Another compatible CSV can
+replace the `--csv` path without changing the loader or feature-selection code.
+
+
+## Downstream classification benchmark
+
+The default configuration and the data-validation profile enable a downstream
+XGBoost benchmark after all configured cluster models have completed. Existing
+custom configurations without a `classification` section retain their previous
+behavior. Set `classification.enabled: false` to run only the clustering workflow.
+Install the declared dependencies with `./.venv/bin/python -m pip install -e .`.
+XGBoost 2.x is the default classifier, behind a dedicated classifier factory.
+
+```yaml
+classification:
+  enabled: true
+  # For another CSV, set its binary target column explicitly.
+  # target_column: default payment next month
+  positive_probability: 0.5
+  recall_threshold: 0.5
+  seed: 12345
+  identifier_columns: [ID]
+  classifiers:
+    xgboost:
+      n_estimators: 100
+      max_depth: 4
+      learning_rate: 0.1
+      n_jobs: 2
+```
+
+CSV targets default to `default payment next month`, with 1 meaning default and
+0 meaning no default. Configured targets are validated as non-null binary labels
+before cluster training and are excluded from clustering features, even if their
+name matches a clustering prefix. Synthetic targets default to `target` and are
+independent Bernoulli labels with the configured probability, generated from the
+named `target:classification` seed stream. Synthetic classification is a pipeline
+smoke test. The complete target table is persisted once per run and re-used by
+ID for the existing train/test cohorts.
+
+Classification uses all source predictors except the target, configured row ID,
+identifier columns, names beginning `id_` or ending `_id`, and generated privacy
+flags. Original Taiwan `ID` is excluded. Classification feature order is saved
+separately from the unchanged `pay_amt`/`bill_` clustering feature order. Numeric
+preprocessing reuses the repository's training-only median imputer and optional
+scaler. Categorical baseline predictors use training-only mode imputation and
+one-hot encoding with unknown categories ignored. The classifier is fitted once
+on the full original training split. Every comparison uses the same saved
+classifier, preprocessing, threshold, test IDs, and labels.
+
+Baseline ROC AUC and AP use class-1 probabilities. Recall uses the configured
+fixed threshold, default 0.5. AP is average precision. Precision-recall points
+retain their own curve thresholds, with a null threshold for the terminal point.
+Unavailable metrics receive null values and explanatory statuses.
+
+Every configured privacy scenario is evaluated for every fitted cluster
+configuration, including unselected search candidates. Failed training candidates
+also receive explicit failed outcomes. Fixed-model snapshots prevent one model
+from overwriting another model's benchmark fit. Candidate fingerprints, training
+ID fingerprints and feature schemas are checked before evaluation.
+
+Privacy evaluation starts from fresh original predictors, joins flags by ID,
+and masks every predictor on rows selected by the existing `replace_when` rule.
+Only this masked frame reaches the privacy imputer. The saved training imputer
+fills missing clustering inputs before the existing model's `predict` method is
+called. Original private values and original unmasked test assignments are not
+used for assignment. Replacement medians for the complete numeric classifier
+predictor set are computed from training rows and each model's fitted training
+memberships using the existing prototype builder. Gaussian block prototypes
+remain separate. Observed values and labels are preserved. No classifier,
+preprocessor, cluster model, or replacement median is fitted on test rows.
+
+The existing median replacement does not support categorical predictors. Such
+privacy combinations are recorded as failed with affected column names and null
+metrics, while their categorical baseline can still complete. Other imputation
+or scoring failures are also recorded. Each machine-readable row includes its
+cohort and label hashes, model configuration, seed, scenario, non-consent and
+masked/imputed counts, threshold, metrics, and changes from its classifier's
+baseline.
+
+Artifacts are saved within each isolated run directory.
+
+- `classification/results.parquet` and `classification/results.json`
+- `classification/precision_recall_curves.parquet`
+- `classification/predictions.parquet`, including IDs, labels and probabilities
+- `classification/classifiers/xgboost/model.joblib` and `preprocessing.joblib`
+- `classification/data/` with original predictors, targets and aligned splits
+- `classification/clusters/` with fixed-model snapshots
+- `classification/imputation/` with training-derived predictor medians
+- `classification/schema.json` with target, feature order and policy details
+- `tables/classification_comparison.md` and `journal_classification_comparison.tex`
+
+The benchmark is recorded as `classification_benchmark` in the run manifest.
+The existing reconstruction reports retain their own metrics. Downstream ROC
+AUC, AP and recall are in the classification comparison table.
+
+Run both complete pipelines from the repository root using the same commands
+as data validation. The validation profile retains fixed `g=5`, `m=2` and all
+previously documented fitting settings.
+
+```bash
+./.venv/bin/python -m cluster_representation --config config/data_validation/pipeline.yml --csv data/input/taiwan.csv --run-name taiwan_csv_validation
+./.venv/bin/python -m cluster_representation --config config/data_validation/pipeline.yml --dataset synthetic --run-name synthetic_dataset_smoke
+```
+
+To regenerate just classification from matching saved training artifacts,
+append `--step classification_benchmark` to the corresponding command. The source
+file, split and preprocessing must still match those saved artifacts. Repeating
+a benchmark fits one new baseline classifier and reuses it across every privacy
+combination in that invocation.
+
+
+### Versioned results and paper tables
+
+Each run stores JSON summaries under `results/v1/`: `run`, `clustering`,
+`privacy`, `consent`, `utility`, `representation`, `scalability`, and a legacy
+`migration` audit. Records carry dataset/run/configuration/classifier/scenario
+identifiers, seed and split fingerprint. Definitions, units, threshold and
+fixed-classifier protocol are persisted. Unavailable metrics use null with a
+status. Additional classifiers can be configured, including `logistic_regression`.
+
+The standalone exporter reads only these JSON summaries. It never opens datasets,
+predictions or models, recomputes metrics, or selects a winner. Missing summaries
+identify the producer stage to rerun. It writes seven full-precision Parquet and
+copy-ready LaTeX `.txt` tables per classifier plus `paper/export_manifest.json`.
+
+```bash
+./.venv/bin/python -m cluster_representation.paper_tables --run-dir artifacts/csv/taiwan/taiwan_csv_validation --classifier xgboost --reference-scenario gdpr_40
+./.venv/bin/python -m cluster_representation.paper_tables --run-dir artifacts/synthetic_dataset_smoke --classifier xgboost --reference-scenario gdpr_40
+```
+
+Omit `--classifier` to export separately for every saved classifier. Change the
+sensitivity display with `--rates 10 20 40 60 80 100`. An explicit reference
+scenario is required unless saved in the run's report configuration. Output is
+`<run>/paper/<classifier>/`, overridable with `--output-dir`.
+
+Paper notation uses m for customer clusters and p for feature clusters, corresponding
+to the custom algorithm's g and m. Automatic selection retains the shared equal-weight
+mean rank of training Silhouette (descending), Davies–Bouldin (ascending) and
+Calinski–Harabasz (descending), with ties broken by smaller customer count then
+feature count. Failed, constraint-violating and invalid-metric candidates are
+excluded. Fixed configurations retain their explicit selection. Test utility
+never selects a winner. These metrics evaluate customer partitions rather than
+feature-group quality. Every candidate remains visible; selected rows are bold.
+
+Representation MAE measures the actual replacement of observed restricted
+transactional cells in original units. Per-feature errors and eligible/covered
+counts accompany pooled errors; pooled values mix feature scales. Incomplete
+coverage has a separate partial MAE. Privacy sizes describe fitted training
+clusters reused across scenarios. Mean size measures aggregation; minimum size
+checks the configured cardinality bound.
+
+Timings use monotonic `perf_counter` seconds. Replacement includes copying,
+masking, saved preprocessing, assignment and training-median replacement.
+Classifier scoring includes its saved preprocessing and probability prediction.
+End-to-end test time is their sum, excluding fitting, metrics and serialization.
+Baseline replacement is zero. Cluster fit time is reported separately.
+
+For legacy outputs, append `--step migrate_results` to the corresponding pipeline
+command. Migration recovers saved validation, winner, cluster sizes and fit time
+without selecting a new winner. Legacy missing precision/F1/accuracy, transactional
+MAE/coverage and separate scoring timers require `--step classification_benchmark`.
+The migration audit records these original gaps; repeated migration preserves
+complete versioned benchmark summaries. Taiwan and synthetic validation runs
+have regenerated these fields. Their fixed RCCC configurations use g=5, m=2;
+CC labeling and multi-candidate/multi-classifier exports are verified in tests.
+
+
+### Live terminal progress
+
+Normal CLI runs and paper exports emit timestamped, flushed progress to stderr.
+Messages identify the dataset/run, stages, candidate configuration and counts,
+validation, selection, classifier training, baseline and GDPR evaluations.
+Long operations report "Still running" every 30 seconds; completion messages
+include elapsed wall-clock seconds. Logging changes no saved metrics or selection.
+Capture both progress and the existing JSON stage summaries with:
+
+```bash
+./.venv/bin/python -m cluster_representation --config config/default.yml --csv data/input/taiwan.csv --run-name taiwan 2>&1 | tee taiwan.log
+./.venv/bin/python -m cluster_representation --config config/data_validation/pipeline.yml --dataset synthetic --run-name synthetic_logging 2>&1 | tee synthetic.log
+```
+
+Paper exports use the same live logging and continue to read only persisted JSON.

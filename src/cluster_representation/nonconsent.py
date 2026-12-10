@@ -30,11 +30,17 @@ def scenario_columns(config: Mapping[str, Any]) -> List[str]:
     ]
 
 
-def generate_nonconsent(config: Mapping[str, Any]) -> pd.DataFrame:
+def generate_nonconsent(config: Mapping[str, Any], ids: Any = None) -> pd.DataFrame:
     """Create binary scenario columns, preserving IDs and scenario stability."""
     settings = config["nonconsent"]
     n_rows = int(config["dataset"]["n_rows"])
-    ids = np.arange(1, n_rows + 1, dtype=np.int64)
+    if ids is None:
+        ids = np.arange(1, n_rows + 1, dtype=np.int64)
+    else:
+        identifiers = pd.Series(ids)
+        if len(identifiers) != n_rows or identifiers.isna().any() or identifiers.duplicated().any():
+            raise ValueError("Non-consent IDs must be unique, non-null, and match the dataset row count")
+        ids = identifiers.to_numpy(copy=True)
     percentages = scenario_percentages(config)
     columns = {config["dataset"]["id_column"]: ids}
 

@@ -1,0 +1,82 @@
+dataset:
+  n_rows: 1000
+  seed: 12345
+  id_column: id_row
+features:
+- name: ft_1
+  distribution: normal
+  parameters:
+    mean: 0
+    std: 1
+- name: ft_2
+  distribution: uniform
+  parameters:
+    low: 0
+    high: 100
+- name: ft_3
+  distribution: exponential
+  parameters:
+    scale: 2
+- name: ft_4
+  distribution: poisson
+  parameters:
+    lam: 5
+- name: ft_5
+  distribution: binomial
+  parameters:
+    n: 10
+    p: 0.3
+- name: ft_6
+  distribution: lognormal
+  parameters:
+    mean: 0
+    sigma: 1
+nonconsent:
+  prefix: gdpr
+  start_percent: 10
+  end_percent: 100
+  step_percent: 10
+  assignment: nested
+  count_rounding: floor
+split:
+  test_size: 0.2
+  seed: 12345
+preprocessing:
+  imputation: median
+  scaling: standard
+models:
+  run:
+  - robust_constrained_coclustering
+prototypes:
+  aggregation: median
+transformation:
+  replace_when: 1
+evaluation:
+  enabled: true
+  silhouette_sample_size: 2000
+pipeline:
+  steps:
+  - generate_dataset
+  - split_dataset
+  - fit_preprocessor
+  - train_model
+  - build_prototypes
+  - transform_test
+  - evaluate
+output:
+  root: ../../artifacts
+  run_name: dataset_validation
+  overwrite: true
+
+classification:
+  enabled: true
+  positive_probability: 0.5
+  recall_threshold: 0.5
+  seed: 12345
+  identifier_columns: [ID]
+  classifiers:
+    xgboost:
+      n_estimators: 100
+      max_depth: 4
+      learning_rate: 0.1
+      n_jobs: 2

@@ -5,6 +5,7 @@ from typing import List
 from .config import LoadedConfig
 from . import stages
 from . import reporting
+from . import classification
 
 
 _FUNCTIONS = {
@@ -64,7 +65,11 @@ def run(config: LoadedConfig) -> List[stages.StageResult]:
                             encoding="utf-8"
                         )
                     )
+        if config.get("classification", {}).get("enabled") and "evaluate" in steps:
+            classification.capture_fixed_model(model_config)
     reporting.export_multi_model_comparisons(
         config, overall_reports, cluster_selection_reports, feature_reports
     )
+    if config.get("classification", {}).get("enabled") and "evaluate" in steps:
+        results.append(classification.run(config))
     return results

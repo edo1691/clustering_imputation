@@ -103,26 +103,30 @@ def test_legacy_robust_rejects_unsupported_row_column_trimming():
         )
 
 
-def test_constrained_coclustering_is_registered_and_unimplemented():
-    model_config = {
-        "name": "constrained_coclustering",
-        "parameters": {
-            "n_row_clusters": 3,
-            "n_column_clusters": 2,
-            "random_state": 12345,
-            "max_iter": 100,
-            "n_init": 5,
-        },
-        "constraints": {"min_row_cluster_size": 10},
-    }
-    model = create_model(model_config)
-    assert model.metadata()["implemented"] is False
-    assert not hasattr(model, "row_trimming_mask_")
-    assert not hasattr(model, "column_trimming_mask_")
-    with pytest.raises(NotImplementedError, match="configuration template only"):
-        model.fit(np.ones((20, 4)))
-    with pytest.raises(NotImplementedError, match="prediction is not implemented"):
-        model.predict(np.ones((2, 4)))
+def test_constrained_coclustering_registry_preserves_parameters_and_reload(tmp_path):
+    from cluster_representation.models.constrained_coclustering import ConstrainedCoclustering
+    parameters = dict(g=2, m=2, seed=12345, iter_max=30, n_init=1,
+                      row_size_min=5, trim_lvl=0.0, c=100)
+    values = np.random.default_rng(42).normal(size=(60, 4))
+    direct = ConstrainedCoclustering(parameters).fit(values)
+    model = create_model({"name": "constrained_coclustering", "parameters": parameters}).fit(values)
+    assert model.parameters == parameters
+    assert model.metadata()["name"] == "constrained_coclustering"
+    np.testing.assert_array_equal(model.labels_, direct.labels_)
+    np.testing.assert_array_equal(model.column_labels_, direct.column_labels_)
+    path = tmp_path / "constrained.joblib"
+    model.save(path)
+    loaded = ConstrainedCoclustering.load(path)
+    np.testing.assert_array_equal(loaded.predict(values), model.predict(values))
+
+
+def test_constrained_coclustering_default_grid_loads():
+    from cluster_representation.config import load_config
+    from cluster_representation.robust_support import search_candidates
+    config = load_config("config/default.yml").for_model("constrained_coclustering")
+    assert [(pair.g, pair.m) for pair in search_candidates(config)] == [
+        (g, m) for g in [5, 6, 7] for m in [1, 2, 3]
+    ]
 
 
 def test_prototypes_use_fitted_memberships_and_original_unit_medians(small_config):
